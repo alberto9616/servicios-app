@@ -359,6 +359,26 @@ const db = {
     if (error) throw error;
     return (data || []).map(r => ({ itemId: r.item_id, zonaId: r.zona_id, cantidad: r.cantidad }));
   },
+  // ── Métodos de pago por zona ──
+  async getMetodosPago() {
+    let q = sb.from("metodos_pago").select("*").order("zona_id").order("orden");
+    if (ZONAS_DUENO) q = q.in("zona_id", ZONAS_DUENO);
+    const { data, error } = await q;
+    if (error) throw error;
+    return (data || []).map(r => ({ dbId: r.id, zonaId: r.zona_id, id: r.nombre, label: r.nombre, emoji: r.emoji || "💳", orden: r.orden }));
+  },
+  async addMetodoPago({ zonaId, nombre, emoji, orden, creadoPor }) {
+    const { error } = await sb.from("metodos_pago").insert({ zona_id: zonaId, nombre, emoji: emoji || "💳", orden: orden || 0, creado_por: creadoPor || null });
+    if (error) throw error;
+  },
+  async deleteMetodoPago(dbId) {
+    const { error } = await sb.from("metodos_pago").delete().eq("id", dbId);
+    if (error) throw error;
+  },
+  async setOrdenMetodoPago(dbId, orden) {
+    const { error } = await sb.from("metodos_pago").update({ orden }).eq("id", dbId);
+    if (error) throw error;
+  },
   async getInventarioMovimientos({ ordenId, itemId, zonaId, limit = 200 } = {}) {
     let q = sb.from("inventario_movimientos").select("*").order("created_at", { ascending: false }).limit(limit);
     if (ordenId) q = q.eq("orden_id", ordenId);
@@ -1477,7 +1497,6 @@ function SideNav({ sesion, tab, setTab, cerrarSesion, ticketsNuevos, ordenesHoy,
       { key: "perfiles",    icon: "📅", label: "Perfiles pago" },
       { key: "zonas",       icon: "🗺️", label: "Zonas" },
       { key: "masivo",       icon: "⚡", label: "Asignación masiva" },
-      { key: "metodos_pago", icon: "💳", label: "Métodos pago" },
       { key: "tipos_orden",  icon: "📋", label: "Tipos de orden" },
       { key: "avisos",       icon: "📢", label: "Avisos" },
       { key: "propaganda",   icon: "🎁", label: "Promociones" },
@@ -1491,6 +1510,7 @@ function SideNav({ sesion, tab, setTab, cerrarSesion, ticketsNuevos, ordenesHoy,
       { key: "tickets",         icon: "🎫", label: "Tickets" },
       { key: "ordenes",         icon: "📋", label: "Órdenes" },
       { key: "clientes",        icon: "👥", label: "Clientes" },
+      { key: "metodos_pago",    icon: "💳", label: "Métodos de pago" },
       { key: "facturacion",     icon: "🧾", label: "Cobros" },
       { key: "equipos_morosos", icon: "📦", label: "Equipos morosos" },
       { key: "equipo",          icon: "👷", label: "Equipo de trabajo" },
@@ -2451,7 +2471,7 @@ function PlanesEquipoCliente({ cliente, usuarioId, db }) {
   );
 }
 
-function PortalSecretario({ usuario, tickets, setTickets, ordenes, setOrdenes, usuarios, setUsuarios, avisos, setAvisos, planes, perfilesPago = [], zonas, propaganda, tabExterno, setTabExterno, inventarioItems, setInventarioItems, inventarioStock, setInventarioStock }) {
+function PortalSecretario({ onMetodosActualizados, usuario, tickets, setTickets, ordenes, setOrdenes, usuarios, setUsuarios, avisos, setAvisos, planes, perfilesPago = [], zonas, propaganda, tabExterno, setTabExterno, inventarioItems, setInventarioItems, inventarioStock, setInventarioStock }) {
   const [tabLocal, setTabLocal] = useState("tickets"); const tab = tabExterno || tabLocal; const setTab = (v) => { setTabLocal(v); if (setTabExterno) setTabExterno(v); };
   const [ticketAbierto, setTicketAbierto] = useState(null);
   const [confirmElimSecretario, setConfirmElimSecretario] = useState(null);
@@ -3557,6 +3577,7 @@ function PortalSecretario({ usuario, tickets, setTickets, ordenes, setOrdenes, u
       )}
       {tab === "equipo" && <SeccionEquipoTrabajo usuarios={usuarios} zonas={zonas} zonaId={usuario.zonaId} />}
       {tab === "inventario" && <SeccionInventario usuario={usuario} zonas={zonas} items={inventarioItems} setItems={setInventarioItems} stock={inventarioStock} setStock={setInventarioStock} />}
+      {tab === "metodos_pago" && <PanelMetodosPago usuario={usuario} zonas={zonas} onActualizar={onMetodosActualizados} />}
       {tab === "equipos_morosos" && <SeccionEquiposMorosos usuarios={usuarios} ordenes={ordenes} setOrdenes={setOrdenes} tecnicos={tecnicos} secretarioId={usuario.id} zonaId={usuario.zonaId} />}
       {confirmElimSecretario && <ModalConfirm titulo={confirmElimSecretario.titulo} mensaje={confirmElimSecretario.mensaje} onCancel={() => setConfirmElimSecretario(null)} onConfirm={() => { confirmElimSecretario.accion(); setConfirmElimSecretario(null); }} />}
       {modalOrdenServicio && (
@@ -4420,15 +4441,26 @@ const METODOS_PAGO_DEFAULT = [
   { id: "Daviplata",      emoji: "📲", label: "Daviplata" },
   { id: "Pago en oficina",emoji: "🏢", label: "Pago en oficina" },
 ];
-// Cargar desde localStorage si el admin los personalizó
-let METODOS_PAGO = (() => {
-  try {
-    const saved = localStorage.getItem("gc_metodos_pago");
-    if (saved) return JSON.parse(saved);
-  } catch {}
-  return METODOS_PAGO_DEFAULT;
-})();
-const getMetodoEmoji = (nombre) => (METODOS_PAGO.find(m => m.id === nombre) || METODOS_PAGO_DEFAULT.find(m => m.id === nombre))?.emoji || "💳";
+// Los métodos de pago viven en la BASE DE DATOS (tabla metodos_pago) y son distintos por zona.
+// Se cargan al iniciar la app; se consultan con metodosParaZona(zonaId).
+let METODOS_POR_ZONA = {};
+let METODOS_CARGADOS = false;
+const setMetodosPagoStore = (lista) => {
+  const m = {};
+  (lista || []).forEach(x => { (m[x.zonaId] = m[x.zonaId] || []).push(x); });
+  Object.values(m).forEach(arr => arr.sort((a, b) => a.orden - b.orden));
+  METODOS_POR_ZONA = m;
+  METODOS_CARGADOS = true;
+};
+const metodosParaZona = (zonaId) => {
+  if (zonaId && METODOS_POR_ZONA[zonaId]?.length) return METODOS_POR_ZONA[zonaId];
+  if (zonaId || !METODOS_CARGADOS) return METODOS_PAGO_DEFAULT; // zona sin configurar o aún cargando
+  // Sin zona (vista "todas"): unión de los métodos de todas las zonas, sin repetir
+  const vistos = new Set(), out = [];
+  Object.values(METODOS_POR_ZONA).flat().forEach(m => { if (!vistos.has(m.id)) { vistos.add(m.id); out.push(m); } });
+  return out.length ? out : METODOS_PAGO_DEFAULT;
+};
+const getMetodoEmoji = (nombre) => (Object.values(METODOS_POR_ZONA).flat().find(m => m.id === nombre) || METODOS_PAGO_DEFAULT.find(m => m.id === nombre))?.emoji || "💳";
 const numeroALetras = (n) => {
   const u = ["","uno","dos","tres","cuatro","cinco","seis","siete","ocho","nueve","diez","once","doce","trece","catorce","quince","dieciséis","diecisiete","dieciocho","diecinueve","veinte","veintiuno","veintidós","veintitrés","veinticuatro","veinticinco","veintiséis","veintisiete","veintiocho","veintinueve"];
   const d = ["","","veinte","treinta","cuarenta","cincuenta","sesenta","setenta","ochenta","noventa"];
@@ -4468,6 +4500,19 @@ function ModalConfirm({ titulo, mensaje, icono, onConfirm, onCancel }) {
 // vista previa en pantalla + botón "Este equipo" (QZ Tray) + cola de impresora remota.
 // Lo que ves en la vista previa es EXACTAMENTE lo que sale en la impresora térmica.
 // ══════════════════════════════════════════════════════════════
+// Fecha y hora siempre en hora de Colombia (sin importar la zona del equipo)
+const TZ_CO = "America/Bogota";
+const _partesCO = (valor) => {
+  const d = valor ? new Date(valor) : new Date();
+  if (isNaN(d)) return null;
+  return Object.fromEntries(new Intl.DateTimeFormat("en-US", { timeZone: TZ_CO, day: "2-digit", month: "2-digit", year: "numeric", hour: "2-digit", minute: "2-digit", hour12: true }).formatToParts(d).map(x => [x.type, x.value]));
+};
+const fmtHoraCO = (valor) => { const p = _partesCO(valor); return p ? `${p.hour}:${p.minute} ${p.dayPeriod}` : ""; };
+const fmtFechaHoraCO = (valor) => { const p = _partesCO(valor); return p ? `${p.day}/${p.month}/${p.year} ${p.hour}:${p.minute} ${p.dayPeriod}` : ""; };
+const fmtFechaIsoCO = (valor) => { const p = _partesCO(valor); return p ? `${p.year}-${p.month}-${p.day}` : ""; };
+// Hora en que se registró el pago: solo la hora si es el mismo día del pago; con fecha si se registró otro día
+const horaPagoTxt = (creadoEn, fechaAbono) => fmtFechaIsoCO(creadoEn) === fechaAbono ? fmtHoraCO(creadoEn) : fmtFechaHoraCO(creadoEn);
+
 const T_COLS = 40; // TM-U220D: 40 columnas
 const tDash = () => "-".repeat(T_COLS) + "\n";
 const tCenter = (txt) => { const t = String(txt ?? "").slice(0, T_COLS); return " ".repeat(Math.max(0, Math.floor((T_COLS - t.length) / 2))) + t + "\n"; };
@@ -4521,7 +4566,12 @@ function TirillaTexto({ titulo, texto, onClose, usuario, facturaId = null }) {
     }).catch(() => {});
   }, []);
 
-  const escpos = () => "\x1B@\n\x1Ba\x00" + texto + "\n\n\n\x1DV\x41\x03";
+  const [ahora, setAhora] = useState(() => new Date());
+  useEffect(() => { const t = setInterval(() => setAhora(new Date()), 20000); return () => clearInterval(t); }, []);
+  const pie = (d) => tDash() + tCols("Impreso:", fmtFechaHoraCO(d));
+  const textoVista = texto + pie(ahora); // lo que se ve en pantalla
+  // Lo que se imprime lleva la hora exacta del momento de imprimir
+  const escpos = () => "\x1B@\n\x1Ba\x00" + texto + pie(new Date()) + "\n\n\n\x1DV\x41\x03";
 
   const imprimirQZ = async () => {
     setQzEstado("conectando");
@@ -4544,7 +4594,7 @@ function TirillaTexto({ titulo, texto, onClose, usuario, facturaId = null }) {
   const imprimirNavegador = () => {
     const ventana = window.open("", "_blank", "width=380,height=750");
     if (!ventana) return;
-    const seguro = texto.replace(/&/g, "&amp;").replace(/</g, "&lt;");
+    const seguro = (texto + pie(new Date())).replace(/&/g, "&amp;").replace(/</g, "&lt;");
     ventana.document.write(`<!DOCTYPE html><html><head><meta charset="UTF-8"><style>
       * { margin: 0; padding: 0; box-sizing: border-box; }
       html, body { width: 76mm; }
@@ -4592,7 +4642,7 @@ function TirillaTexto({ titulo, texto, onClose, usuario, facturaId = null }) {
           {window.qz ? " — listo ✅" : " — no detectado, intenta igual o usa 🌐"}
         </div>
         <div style={{ padding: "10px 12px", display: "flex", justifyContent: "center" }}>
-          <pre style={{ margin: 0, fontFamily: "'Courier New', monospace", fontSize: 12, lineHeight: 1.3, color: "#000", whiteSpace: "pre", overflowX: "auto", maxWidth: "100%" }}>{texto}</pre>
+          <pre style={{ margin: 0, fontFamily: "'Courier New', monospace", fontSize: 12, lineHeight: 1.3, color: "#000", whiteSpace: "pre", overflowX: "auto", maxWidth: "100%" }}>{textoVista}</pre>
         </div>
       </div>
     </div>
@@ -4611,6 +4661,8 @@ function ReciboImprimible({ factura, abonos, nombreEmpresa, telefono, telefono2,
   const esPagoParcial = abonos.length > 1; // hubo abonos anteriores, este es uno más
   const mostrarAbonos = abonos.length > 0 && !pagado;
   const [qzEstado, setQzEstado] = useState("idle"); // idle | conectando | ok | error
+  const [ahora, setAhora] = useState(() => new Date());
+  useEffect(() => { const t = setInterval(() => setAhora(new Date()), 20000); return () => clearInterval(t); }, []);
   const [impresoras, setImpresoras] = useState([]);
   const [impresoraSeleccionada, setImpresoraSeleccionada] = useState("");
   const [enviandoCola, setEnviandoCola] = useState(false);
@@ -4688,7 +4740,8 @@ function ReciboImprimible({ factura, abonos, nombreEmpresa, telefono, telefono2,
       ? "Pago #" + String(abonos[0].numeroPago).padStart(5, "0")
       : null;
     if (numPago) d += cols("No. de pago:", numPago);
-    d += cols("Fecha:", fecha);
+    d += cols("Fecha pago:", fecha);
+    if (lastAbono?.creadoEn) d += cols("Hora de pago:", horaPagoTxt(lastAbono.creadoEn, lastAbono.fecha));
     d += SEP_DASH;
 
     // Cliente — centrado manual
@@ -4745,6 +4798,10 @@ function ReciboImprimible({ factura, abonos, nombreEmpresa, telefono, telefono2,
       d += ALIGN_LFT + SEP_DOT;
       d += cols("Metodo de pago:", factura.metodoPago);
     }
+
+    // Hora de impresión: se calcula en el instante exacto en que se manda a imprimir
+    if (!factura.metodoPago) d += ALIGN_LFT + SEP_DOT; else d += ALIGN_LFT;
+    d += cols("Impreso:", fmtFechaHoraCO(new Date()));
 
     // Firma
     d += LF + SEP_DOT;
@@ -4817,6 +4874,8 @@ function ReciboImprimible({ factura, abonos, nombreEmpresa, telefono, telefono2,
 
   // ── Fallback: imprimir desde navegador ───────────────────────────
   const imprimirNavegador = () => {
+    const elImpreso = document.getElementById("recibo-impreso-hora");
+    if (elImpreso) elImpreso.textContent = fmtFechaHoraCO(new Date()); // hora exacta de esta impresión
     const contenido = document.getElementById("recibo-print").innerHTML;
     const ventana = window.open("", "_blank", "width=380,height=750");
     ventana.document.write(`<!DOCTYPE html><html><head><meta charset="UTF-8"><style>
@@ -4922,6 +4981,12 @@ function ReciboImprimible({ factura, abonos, nombreEmpresa, telefono, telefono2,
                   <span>Fecha pago:</span>
                   <span style={{ fontWeight: 700 }}>{fechaPago}</span>
                 </div>
+                {lastAbono?.creadoEn && (
+                  <div style={{ display: "flex", justifyContent: "space-between", fontSize: 11 }}>
+                    <span>Hora de pago:</span>
+                    <span style={{ fontWeight: 700 }}>{horaPagoTxt(lastAbono.creadoEn, lastAbono.fecha)}</span>
+                  </div>
+                )}
               </>
             );
           })()}
@@ -5033,6 +5098,10 @@ function ReciboImprimible({ factura, abonos, nombreEmpresa, telefono, telefono2,
           )}
 
           <div style={{ borderTop: "1px dashed #000", margin: "6px 0 4px" }} />
+          <div style={{ display: "flex", justifyContent: "space-between", fontSize: 11 }}>
+            <span>Impreso:</span>
+            <span id="recibo-impreso-hora" style={{ fontWeight: 700 }}>{fmtFechaHoraCO(ahora)}</span>
+          </div>
 
           {/* Firma secretario */}
           <div style={{ textAlign: "center", fontSize: 15, marginTop: 18 }}>
@@ -5352,6 +5421,11 @@ function ModuloFacturacion({ usuario, usuarios, setUsuarios, zonas, planes, perf
   const [modalRecibo, setModalRecibo] = useState(null);
   const [abonosModal, setAbonosModal] = useState([]);
   const [nuevoAbono, setNuevoAbono] = useState({ monto: "", metodoPago: "Efectivo", observacion: "", fecha: fechaLocal() });
+  useEffect(() => {
+    if (!modalAbono) return;
+    const l = metodosParaZona(modalAbono.zonaId);
+    if (l.length && !l.some(m => m.id === nuevoAbono.metodoPago)) setNuevoAbono(a => ({ ...a, metodoPago: l[0].id }));
+  }, [modalAbono]);
   const [descuentoPPAplicado, setDescuentoPPAplicado] = useState(false);
   const [errAbono, setErrAbono] = useState("");
   const [registrandoPago, setRegistrandoPago] = useState(false);
@@ -5798,7 +5872,7 @@ function ModuloFacturacion({ usuario, usuarios, setUsuarios, zonas, planes, perf
                 </Field>
                 <Field label="Método de pago">
                   <Sel value={nuevoAbono.metodoPago} onChange={e => setNuevoAbono({ ...nuevoAbono, metodoPago: e.target.value })}>
-                    {METODOS_PAGO.map(m => <option key={m.id} value={m.id}>{m.emoji} {m.label}</option>)}
+                    {metodosParaZona(modalAbono.zonaId).map(m => <option key={m.id} value={m.id}>{m.emoji} {m.label}</option>)}
                   </Sel>
                 </Field>
                 <Field label="Fecha de pago">
@@ -6675,7 +6749,7 @@ function SeccionEmitidas({ usuario, facturas, setFacturas, facturasHistoricas = 
         </Sel>
         <Sel value={filtroMetodo} onChange={e => setFiltroMetodo(e.target.value)} style={{ width: "auto", minWidth: 130 }}>
           <option value="todos">Todos los tipos de pago</option>
-          {METODOS_PAGO.map(m => <option key={m.id} value={m.id}>{m.emoji} {m.label}</option>)}
+          {metodosParaZona(filtroZona && filtroZona !== "todas" ? filtroZona : (["admin", "superusuario", "dueno", "jefe"].includes(usuario?.rol) ? null : usuario?.zonaId)).map(m => <option key={m.id} value={m.id}>{m.emoji} {m.label}</option>)}
           <option value="sin">Sin pago registrado</option>
         </Sel>
         {filtroMetodo !== "todos" && (
@@ -7419,6 +7493,10 @@ function SeccionCierreCaja({ usuario, facturas, facturasHistoricas = [], usuario
 function PanelAbonoMasivo({ clienteBuscado, facturasCliente, deudaTotal, usuario, setFacturas, hoyStr, dbObj, agregarAbonoHoyRef }) {
   const [montoAbono, setMontoAbono] = useState("");
   const [metodoPago, setMetodoPago] = useState("Efectivo");
+  useEffect(() => {
+    const l = metodosParaZona(facturasCliente?.[0]?.zonaId);
+    if (l.length && !l.some(m => m.id === metodoPago)) setMetodoPago(l[0].id);
+  }, [facturasCliente?.[0]?.zonaId]);
   const [procesando, setProcesando] = useState(false);
   const [simulacion, setSimulacion] = useState([]);
   const mesesNombres = ["Enero","Febrero","Marzo","Abril","Mayo","Junio","Julio","Agosto","Septiembre","Octubre","Noviembre","Diciembre"];
@@ -7489,7 +7567,7 @@ function PanelAbonoMasivo({ clienteBuscado, facturasCliente, deudaTotal, usuario
         </Field>
         <Field label="Método de pago">
           <Sel value={metodoPago} onChange={e => setMetodoPago(e.target.value)}>
-            {METODOS_PAGO.map(m => <option key={m.id} value={m.id}>{m.emoji} {m.label}</option>)}
+            {metodosParaZona(facturasCliente?.[0]?.zonaId).map(m => <option key={m.id} value={m.id}>{m.emoji} {m.label}</option>)}
           </Sel>
         </Field>
       </div>
@@ -10596,84 +10674,90 @@ function PanelTiposOrden() {
 // ══════════════════════════════════════════════════════════════
 // PANEL MÉTODOS DE PAGO — Gestión desde admin/superusuario
 // ══════════════════════════════════════════════════════════════
-function PanelMetodosPago({ onActualizar }) {
-  const [metodos, setMetodos] = React.useState(() => {
-    try { const s = localStorage.getItem("gc_metodos_pago"); if (s) return JSON.parse(s); } catch {}
-    return METODOS_PAGO_DEFAULT.map(m => ({ ...m }));
-  });
+function PanelMetodosPago({ usuario, zonas, onActualizar }) {
+  // Solo los secretarios y el superusuario pueden agregar / quitar / ordenar métodos de pago
+  const puedeEditar = ["secretario", "superusuario"].includes(usuario?.rol);
+  const zonasVisibles = usuario?.rol === "superusuario" ? zonas : zonas.filter(z => zonasDeUsuario(usuario).includes(z.id));
+  const [zonaSel, setZonaSel] = React.useState(() => zonasVisibles[0]?.id || "");
   const [nuevoNombre, setNuevoNombre] = React.useState("");
   const [nuevoEmoji, setNuevoEmoji] = React.useState("💳");
   const [msg, setMsg] = React.useState(null);
-  const [dragIdx, setDragIdx] = React.useState(null);
+  const [guardando, setGuardando] = React.useState(false);
+  const [, forzar] = React.useState(0);
 
-  const guardar = (lista) => {
+  const lista = METODOS_POR_ZONA[zonaSel] || [];
+  const nombreZona = zonas.find(z => z.id === zonaSel)?.nombre || "";
+  const avisar = (ok, txt) => { setMsg({ ok, txt }); setTimeout(() => setMsg(null), 3000); };
+  const refrescar = async () => { try { if (onActualizar) await onActualizar(); } catch {} forzar(n => n + 1); };
+
+  const agregar = async (nombreIn, emojiIn) => {
+    if (!puedeEditar) return false;
+    const nombre = (nombreIn ?? nuevoNombre).trim();
+    if (!nombre) { avisar(false, "Escribe el nombre del método."); return false; }
+    if (lista.find(m => m.id.toLowerCase() === nombre.toLowerCase())) { avisar(false, "Ya existe un método con ese nombre en esta zona."); return false; }
+    setGuardando(true);
     try {
-      localStorage.setItem("gc_metodos_pago", JSON.stringify(lista));
-      // Actualizar la variable global en tiempo de ejecución
-      METODOS_PAGO.length = 0;
-      lista.forEach(m => METODOS_PAGO.push(m));
-      if (onActualizar) onActualizar(lista);
-    } catch {}
-  };
-
-  const agregar = () => {
-    const nombre = nuevoNombre.trim();
-    if (!nombre) { setMsg({ ok: false, txt: "Escribe el nombre del método." }); return; }
-    if (metodos.find(m => m.id.toLowerCase() === nombre.toLowerCase())) {
-      setMsg({ ok: false, txt: "Ya existe un método con ese nombre." }); return;
+      const maxOrden = lista.reduce((a, m) => Math.max(a, m.orden || 0), 0);
+      await db.addMetodoPago({ zonaId: zonaSel, nombre, emoji: emojiIn ?? (nuevoEmoji || "💳"), orden: maxOrden + 1, creadoPor: usuario?.usuario });
+      await refrescar();
+      if (nombreIn === undefined) { setNuevoNombre(""); setNuevoEmoji("💳"); avisar(true, `"${nombre}" agregado a ${nombreZona}.`); }
+      setGuardando(false);
+      return true;
+    } catch (e) {
+      avisar(false, "No se pudo guardar: " + (e.message || e));
+      setGuardando(false);
+      return false;
     }
-    const nueva = [...metodos, { id: nombre, emoji: nuevoEmoji || "💳", label: nombre }];
-    setMetodos(nueva);
-    guardar(nueva);
-    setNuevoNombre("");
-    setNuevoEmoji("💳");
-    setMsg({ ok: true, txt: `"${nombre}" agregado correctamente.` });
-    setTimeout(() => setMsg(null), 2500);
   };
 
-  const eliminar = (id) => {
-    if (METODOS_PAGO_DEFAULT.find(m => m.id === id)) {
-      if (!window.confirm(`"${id}" es un método predeterminado. ¿Seguro que deseas eliminarlo?`)) return;
-    }
-    const nueva = metodos.filter(m => m.id !== id);
-    setMetodos(nueva);
-    guardar(nueva);
+  const eliminar = async (m) => {
+    if (!puedeEditar) return;
+    if (lista.length <= 1) { avisar(false, "Debe quedar al menos un método de pago en la zona."); return; }
+    if (!window.confirm(`¿Eliminar "${m.label}" de ${nombreZona}?\n\nLos pagos ya registrados con este método no se borran ni cambian.`)) return;
+    try { await db.deleteMetodoPago(m.dbId); await refrescar(); }
+    catch (e) { avisar(false, "No se pudo eliminar: " + (e.message || e)); }
   };
 
-  const moverArriba = (idx) => {
-    if (idx === 0) return;
-    const nueva = [...metodos];
-    [nueva[idx-1], nueva[idx]] = [nueva[idx], nueva[idx-1]];
-    setMetodos(nueva);
-    guardar(nueva);
-  };
-  const moverAbajo = (idx) => {
-    if (idx === metodos.length - 1) return;
-    const nueva = [...metodos];
-    [nueva[idx], nueva[idx+1]] = [nueva[idx+1], nueva[idx]];
-    setMetodos(nueva);
-    guardar(nueva);
+  const mover = async (idx, dir) => {
+    if (!puedeEditar) return;
+    const j = idx + dir;
+    if (j < 0 || j >= lista.length) return;
+    const A = lista[idx], B = lista[j];
+    try { await Promise.all([db.setOrdenMetodoPago(A.dbId, B.orden), db.setOrdenMetodoPago(B.dbId, A.orden)]); await refrescar(); }
+    catch (e) { avisar(false, "No se pudo reordenar: " + (e.message || e)); }
   };
 
-  const restaurarDefecto = () => {
-    if (!window.confirm("¿Restaurar los métodos de pago predeterminados?")) return;
-    const def = METODOS_PAGO_DEFAULT.map(m => ({ ...m }));
-    setMetodos(def);
-    guardar(def);
-    setMsg({ ok: true, txt: "Métodos restaurados a los valores predeterminados." });
-    setTimeout(() => setMsg(null), 2500);
+  const faltantesBasicos = METODOS_PAGO_DEFAULT.filter(d => !lista.find(m => m.id === d.id));
+  const agregarBasicos = async () => {
+    for (const d of faltantesBasicos) { const ok = await agregar(d.id, d.emoji); if (!ok) return; }
+    avisar(true, "Métodos básicos agregados.");
   };
 
-  const EMOJIS_SUGERIDOS = ["💵","🏦","📱","📲","🏢","💳","🏧","💰","📧","🔄","💎","🎫"];
+  const EMOJIS_SUGERIDOS = ["💵", "🏦", "📱", "📲", "🏢", "💳", "🧾", "🪙", "🏧", "💰", "🤝", "🔁"];
+
+  if (!zonasVisibles.length) {
+    return <div style={{ padding: 20, color: GC.ink3, fontSize: 14 }}>No tienes una zona asignada para administrar métodos de pago.</div>;
+  }
 
   return (
     <div>
       <div style={{ background: GC.bg2, border: "1px solid " + GC.border, borderRadius: 12, padding: "14px 18px", marginBottom: 20 }}>
-        <div style={{ fontWeight: 700, color: GC.ink, fontSize: 14, marginBottom: 4 }}>💳 Métodos de pago activos</div>
+        <div style={{ fontWeight: 700, color: GC.ink, fontSize: 14, marginBottom: 4 }}>💳 Métodos de pago por zona</div>
         <div style={{ fontSize: 12, color: GC.ink3, marginBottom: 14 }}>
-          Estos métodos aparecen al registrar un cobro. Puedes agregar, eliminar y reordenar.
-          Los cambios se guardan localmente en este navegador.
+          Cada zona tiene sus propios métodos y se guardan en la base de datos: todos los equipos los ven igual.
+          {puedeEditar ? " Aquí puedes agregar, quitar y reordenar los de la zona." : " Solo los secretarios y el superusuario pueden modificarlos."}
         </div>
+
+        {zonasVisibles.length > 1 ? (
+          <div style={{ marginBottom: 14 }}>
+            <label style={{ fontSize: 11, color: GC.ink3, display: "block", marginBottom: 4 }}>Zona</label>
+            <Sel value={zonaSel} onChange={e => setZonaSel(e.target.value)}>
+              {zonasVisibles.map(z => <option key={z.id} value={z.id}>📍 {z.nombre}</option>)}
+            </Sel>
+          </div>
+        ) : (
+          <div style={{ marginBottom: 14, fontWeight: 700, color: GC.ink, fontSize: 13 }}>📍 {nombreZona}</div>
+        )}
 
         {msg && (
           <div style={{ background: msg.ok ? GC.brandLight : GC.dangerBg, border: "1px solid " + (msg.ok ? GC.brandMid : GC.dangerBdr), borderRadius: 8, padding: "8px 12px", marginBottom: 12, fontSize: 13, color: msg.ok ? GC.brandText : GC.danger }}>
@@ -10681,70 +10765,58 @@ function PanelMetodosPago({ onActualizar }) {
           </div>
         )}
 
-        {/* Lista editable */}
         <div style={{ display: "flex", flexDirection: "column", gap: 6, marginBottom: 16 }}>
-          {metodos.map((m, idx) => (
-            <div key={m.id} style={{ display: "flex", alignItems: "center", gap: 10, background: "#fff", border: "1px solid " + GC.border, borderRadius: 10, padding: "10px 14px" }}>
+          {lista.length === 0 && <div style={{ fontSize: 13, color: GC.ink3 }}>Esta zona aún no tiene métodos configurados.</div>}
+          {lista.map((m, idx) => (
+            <div key={m.dbId} style={{ display: "flex", alignItems: "center", gap: 10, background: "#fff", border: "1px solid " + GC.border, borderRadius: 10, padding: "10px 14px" }}>
               <span style={{ fontSize: 20, minWidth: 28 }}>{m.emoji}</span>
               <span style={{ flex: 1, fontWeight: 600, color: GC.ink, fontSize: 14 }}>{m.label}</span>
-              {METODOS_PAGO_DEFAULT.find(d => d.id === m.id) && (
-                <span style={{ fontSize: 10, color: GC.ink4, background: GC.bg3, borderRadius: 6, padding: "1px 7px" }}>predeterminado</span>
+              {puedeEditar && (
+                <div style={{ display: "flex", gap: 4 }}>
+                  <button onClick={() => mover(idx, -1)} disabled={idx === 0}
+                    style={{ background: GC.bg3, border: "none", borderRadius: 6, padding: "4px 8px", cursor: idx === 0 ? "not-allowed" : "pointer", opacity: idx === 0 ? 0.3 : 1, fontSize: 13 }}>▲</button>
+                  <button onClick={() => mover(idx, 1)} disabled={idx === lista.length - 1}
+                    style={{ background: GC.bg3, border: "none", borderRadius: 6, padding: "4px 8px", cursor: idx === lista.length - 1 ? "not-allowed" : "pointer", opacity: idx === lista.length - 1 ? 0.3 : 1, fontSize: 13 }}>▼</button>
+                  <button onClick={() => eliminar(m)}
+                    style={{ background: GC.dangerBg, color: GC.danger, border: "none", borderRadius: 6, padding: "4px 9px", cursor: "pointer", fontSize: 13, fontWeight: 700 }}>🗑️</button>
+                </div>
               )}
-              <div style={{ display: "flex", gap: 4 }}>
-                <button onClick={() => moverArriba(idx)} disabled={idx === 0}
-                  style={{ background: GC.bg3, border: "none", borderRadius: 6, padding: "4px 8px", cursor: idx === 0 ? "not-allowed" : "pointer", opacity: idx === 0 ? 0.3 : 1, fontSize: 13 }}>▲</button>
-                <button onClick={() => moverAbajo(idx)} disabled={idx === metodos.length-1}
-                  style={{ background: GC.bg3, border: "none", borderRadius: 6, padding: "4px 8px", cursor: idx === metodos.length-1 ? "not-allowed" : "pointer", opacity: idx === metodos.length-1 ? 0.3 : 1, fontSize: 13 }}>▼</button>
-                <button onClick={() => eliminar(m.id)}
-                  style={{ background: GC.dangerBg, color: GC.danger, border: "none", borderRadius: 6, padding: "4px 9px", cursor: "pointer", fontSize: 13, fontWeight: 700 }}>🗑️</button>
-              </div>
             </div>
           ))}
         </div>
 
-        {/* Agregar nuevo */}
-        <div style={{ background: GC.brandLight, border: "1px solid " + GC.brandMid, borderRadius: 12, padding: "14px 16px" }}>
-          <div style={{ fontWeight: 700, color: GC.brandText, fontSize: 13, marginBottom: 10 }}>➕ Agregar método de pago</div>
-          <div style={{ display: "flex", gap: 8, alignItems: "flex-start", flexWrap: "wrap" }}>
-            <div style={{ flex: 1, minWidth: 160 }}>
-              <label style={{ fontSize: 11, color: GC.ink3, display: "block", marginBottom: 4 }}>Nombre</label>
-              <Inp value={nuevoNombre} onChange={e => setNuevoNombre(e.target.value)}
-                onKeyDown={e => e.key === "Enter" && agregar()}
-                placeholder="Ej: PSE, Banco Agrario, Bold..." />
+        {puedeEditar && (
+          <div style={{ background: GC.brandLight, border: "1px solid " + GC.brandMid, borderRadius: 12, padding: "14px 16px" }}>
+            <div style={{ fontWeight: 700, color: GC.brandText, fontSize: 13, marginBottom: 10 }}>➕ Agregar método de pago a {nombreZona}</div>
+            <div style={{ display: "flex", gap: 8, alignItems: "flex-start", flexWrap: "wrap" }}>
+              <div style={{ flex: 1, minWidth: 160 }}>
+                <label style={{ fontSize: 11, color: GC.ink3, display: "block", marginBottom: 4 }}>Nombre</label>
+                <Inp value={nuevoNombre} onChange={e => setNuevoNombre(e.target.value)}
+                  onKeyDown={e => e.key === "Enter" && agregar()}
+                  placeholder="Ej: Cuenta Bancolombia, Nequi Juan, Bold..." />
+              </div>
+              <div>
+                <label style={{ fontSize: 11, color: GC.ink3, display: "block", marginBottom: 4 }}>Emoji</label>
+                <Inp value={nuevoEmoji} onChange={e => setNuevoEmoji(e.target.value)}
+                  style={{ width: 60, textAlign: "center", fontSize: 20 }} maxLength={2} />
+              </div>
+              <div style={{ alignSelf: "flex-end" }}>
+                <Btn onClick={() => agregar()} disabled={guardando} style={{ whiteSpace: "nowrap" }}>{guardando ? "Guardando..." : "Agregar"}</Btn>
+              </div>
             </div>
-            <div>
-              <label style={{ fontSize: 11, color: GC.ink3, display: "block", marginBottom: 4 }}>Emoji</label>
-              <Inp value={nuevoEmoji} onChange={e => setNuevoEmoji(e.target.value)}
-                style={{ width: 60, textAlign: "center", fontSize: 20 }} maxLength={2} />
+            <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginTop: 10 }}>
+              {EMOJIS_SUGERIDOS.map(e => (
+                <button key={e} onClick={() => setNuevoEmoji(e)} style={{ background: nuevoEmoji === e ? GC.brandMid : "#fff", border: "1px solid " + GC.border, borderRadius: 8, padding: "3px 8px", cursor: "pointer", fontSize: 16 }}>{e}</button>
+              ))}
             </div>
-            <div style={{ alignSelf: "flex-end" }}>
-              <Btn onClick={agregar} style={{ whiteSpace: "nowrap" }}>Agregar</Btn>
-            </div>
-          </div>
-          {/* Emojis sugeridos */}
-          <div style={{ display: "flex", gap: 6, marginTop: 10, flexWrap: "wrap" }}>
-            <span style={{ fontSize: 11, color: GC.ink3, alignSelf: "center" }}>Sugeridos:</span>
-            {EMOJIS_SUGERIDOS.map(e => (
-              <button key={e} onClick={() => setNuevoEmoji(e)}
-                style={{ background: nuevoEmoji === e ? GC.brandMid : "#fff", border: "1px solid " + GC.border, borderRadius: 6, padding: "3px 8px", cursor: "pointer", fontSize: 16, fontFamily: "inherit" }}>
-                {e}
+            {faltantesBasicos.length > 0 && (
+              <button onClick={agregarBasicos} disabled={guardando}
+                style={{ marginTop: 12, background: "transparent", color: GC.brandText, border: "1px dashed " + GC.brandMid, borderRadius: 8, padding: "6px 12px", cursor: "pointer", fontSize: 12, fontWeight: 600 }}>
+                Agregar los básicos que faltan ({faltantesBasicos.map(d => d.label).join(", ")})
               </button>
-            ))}
+            )}
           </div>
-        </div>
-
-        {/* Restaurar */}
-        <div style={{ marginTop: 14, display: "flex", justifyContent: "flex-end" }}>
-          <button onClick={restaurarDefecto}
-            style={{ background: "none", border: "1px solid " + GC.border2, borderRadius: 8, padding: "6px 14px", cursor: "pointer", fontSize: 12, color: GC.ink3, fontFamily: "inherit" }}>
-            🔄 Restaurar predeterminados
-          </button>
-        </div>
-      </div>
-
-      {/* Instrucción para producción */}
-      <div style={{ background: GC.infoBg, border: "1px solid " + GC.infoBdr, borderRadius: 10, padding: "10px 14px", fontSize: 12, color: "#1e40af" }}>
-        ℹ️ Los cambios se guardan en este navegador. Si usas múltiples PCs, repite la configuración en cada uno, o pide al desarrollador guardarlos en la base de datos.
+        )}
       </div>
     </div>
   );
@@ -10901,7 +10973,7 @@ function exportarMorosos(facturasHistoricas, facturasMes, usuarios, zonas, anioA
   return rows.length;
 }
 
-function PortalAdmin({ usuarios, setUsuarios, avisos, setAvisos, tickets, setTickets, ordenes, setOrdenes, planes, setPlanes, perfilesPago = [], setPerfilesPago, zonas, setZonas, propaganda, setPropaganda, sesion, setSesion, tabExterno, setTabExterno, inventarioItems, setInventarioItems, inventarioStock, setInventarioStock }) {
+function PortalAdmin({ onMetodosActualizados, usuarios, setUsuarios, avisos, setAvisos, tickets, setTickets, ordenes, setOrdenes, planes, setPlanes, perfilesPago = [], setPerfilesPago, zonas, setZonas, propaganda, setPropaganda, sesion, setSesion, tabExterno, setTabExterno, inventarioItems, setInventarioItems, inventarioStock, setInventarioStock }) {
   const [tabLocal, setTabLocal] = useState("usuarios"); const esJefe = ["jefe", "dueno"].includes(sesion?.rol); const TABS_JEFE = ["ordenes", "usuarios", "facturacion"]; const tabCruda = tabExterno || tabLocal; const tab = esJefe && !TABS_JEFE.includes(tabCruda) ? "usuarios" : tabCruda; const setTab = (v) => { if (esJefe && !TABS_JEFE.includes(v)) return; setTabLocal(v); if (setTabExterno) setTabExterno(v); };
   const [editU, setEditU] = useState(null);
   const [editA, setEditA] = useState(null);
@@ -11198,9 +11270,9 @@ function PortalAdmin({ usuarios, setUsuarios, avisos, setAvisos, tickets, setTic
 
       {/* ── TAB MI CUENTA ── */}
       {tab === "metodos_pago" && (
-        <PanelMetodosPago onActualizar={(lista) => {
-          setTab("metodos_pago");
-        }} />
+        sesion?.rol === "superusuario"
+          ? <PanelMetodosPago usuario={sesion} zonas={zonas} onActualizar={onMetodosActualizados} />
+          : <div style={{ padding: 20, color: GC.ink3, fontSize: 14 }}>🔒 Los métodos de pago los administran los secretarios de cada zona y el superusuario.</div>
       )}
 
       {tab === "tipos_orden" && (
@@ -12404,6 +12476,20 @@ function ModoSoloLectura() {
   );
 }
 
+// Ejecuta una consulta con tiempo límite y reintentos (la base puede estar reiniciándose o lenta).
+const conReintento = async (fn, intentos = 4, limiteMs = 40000) => {
+  let ultimo;
+  for (let i = 0; i < intentos; i++) {
+    try {
+      return await Promise.race([fn(), new Promise((_, rej) => setTimeout(() => rej(new Error("TIMEOUT")), limiteMs))]);
+    } catch (e) {
+      ultimo = e;
+      await new Promise(r => setTimeout(r, 2000 * (i + 1)));
+    }
+  }
+  throw ultimo;
+};
+
 export default function App() {
   const [usuarios, setUsuarios] = useState([]);
   const [avisos, setAvisos] = useState([]);
@@ -12431,6 +12517,17 @@ export default function App() {
   });
   const [loginError, setLoginError] = useState("");
   const [cargando, setCargando] = useState(true);
+  const [lento, setLento] = useState(false);
+  const [, setMetodosVersion] = useState(0);
+  const recargarMetodosPago = async () => {
+    try { setMetodosPagoStore(await db.getMetodosPago()); } catch (e) { console.error("Error recargando métodos de pago:", e); }
+    setMetodosVersion(v => v + 1);
+  };
+  useEffect(() => {
+    if (!cargando) { setLento(false); return; }
+    const t = setTimeout(() => setLento(true), 15000);
+    return () => clearTimeout(t);
+  }, [cargando]);
   const [errorBD, setErrorBD] = useState(null);
   const [tabActual, setTabActual] = useState(() => {
     // Restaurar la última pestaña visitada al recargar
@@ -12456,11 +12553,16 @@ export default function App() {
     const cargar = async () => {
       try {
         setCargando(true);
-        const [z, pl, perf, u, a, t, o, pr, invItems, invStock] = await Promise.all([
-          db.getZonas(), db.getPlanes(), db.getPerfilesPago(), db.getUsuarios(),
-          db.getAvisos(), db.getTickets(), db.getOrdenes(), db.getPropaganda(),
-          db.getInventarioItems(), db.getInventarioStock(),
+        // Se pide por etapas (antes eran 10 listas pesadas a la vez) y cada una con reintentos
+        const [z, pl, perf, a, pr, invItems, invStock, metodosBD] = await Promise.all([
+          conReintento(() => db.getZonas()), conReintento(() => db.getPlanes()), conReintento(() => db.getPerfilesPago()),
+          conReintento(() => db.getAvisos()), conReintento(() => db.getPropaganda()),
+          conReintento(() => db.getInventarioItems()), conReintento(() => db.getInventarioStock()),
+          conReintento(() => db.getMetodosPago()).catch(() => null), // si falla, se usan los básicos y la app sigue
         ]);
+        if (metodosBD) setMetodosPagoStore(metodosBD);
+        const u = await conReintento(() => db.getUsuarios());
+        const [t, o] = await Promise.all([conReintento(() => db.getTickets()), conReintento(() => db.getOrdenes())]);
         setZonas(z); setPlanes(pl); setPerfilesPago(perf); setUsuarios(u);
         setAvisos(a); setTickets(t); setOrdenes(o); setPropaganda(pr);
         // Si todavía no hay ítems de inventario creados, sembrar los básicos una sola vez.
@@ -12487,7 +12589,7 @@ export default function App() {
         } catch {}
       } catch (err) {
         console.error("Error cargando datos:", err);
-        setErrorBD("No se pudo conectar con la base de datos. Verifica tu SUPABASE_URL y SUPABASE_ANON.");
+        setErrorBD("No se pudo conectar con la base de datos. Puede estar reiniciándose o muy ocupada. Espera un minuto e intenta de nuevo.");
       } finally {
         setCargando(false);
       }
@@ -12580,6 +12682,12 @@ export default function App() {
     <div style={{ minHeight: "100vh", background: GC.ink, display: "flex", alignItems: "center", justifyContent: "center", flexDirection: "column", gap: 16, fontFamily: "'Plus Jakarta Sans','Segoe UI',sans-serif" }}>
       <div style={{ width: 56, height: 56, background: GC.brand, borderRadius: 16, display: "flex", alignItems: "center", justifyContent: "center", fontSize: 28 }}>📡</div>
       <div style={{ color: GC.brand, fontWeight: 700, fontSize: 16 }}>Conectando con la base de datos…</div>
+      {lento && (
+        <div style={{ color: "rgba(255,255,255,.6)", fontSize: 13, textAlign: "center", maxWidth: 320, lineHeight: 1.5 }}>
+          Está tardando más de lo normal. La base de datos puede estar ocupada; el sistema sigue intentando automáticamente.
+          <div><button onClick={() => window.location.reload()} style={{ marginTop: 10, background: "transparent", color: GC.brand, border: "1px solid " + GC.brand, borderRadius: 8, padding: "6px 14px", cursor: "pointer", fontSize: 12, fontWeight: 700 }}>Recargar</button></div>
+        </div>
+      )}
       <div style={{ color: "rgba(255,255,255,.35)", fontSize: 12, letterSpacing: ".1em", textTransform: "uppercase" }}>GC HOGAR · NET. S.A.S</div>
     </div>
   );
@@ -12591,11 +12699,7 @@ export default function App() {
         <div style={{ fontSize: 40, marginBottom: 12 }}>⚠️</div>
         <h2 style={{ color: GC.danger, marginBottom: 12, fontSize: 20 }}>Error de conexión</h2>
         <p style={{ color: GC.ink2, fontSize: 14, lineHeight: 1.6, marginBottom: 20 }}>{errorBD}</p>
-        <div style={{ background: GC.bg3, borderRadius: 10, padding: 14, textAlign: "left", fontSize: 12, color: GC.ink3, lineHeight: 1.8 }}>
-          <div>1. Abre el archivo <strong style={{color:GC.ink}}>App.jsx</strong></div>
-          <div>2. Edita las constantes <strong style={{color:GC.brand}}>SUPABASE_URL</strong> y <strong style={{color:GC.brand}}>SUPABASE_ANON</strong></div>
-          <div>3. Ejecuta el schema SQL en Supabase -> SQL Editor</div>
-        </div>
+        <button onClick={() => window.location.reload()} style={{ background: GC.brand, color: "#fff", border: "none", borderRadius: 10, padding: "12px 28px", cursor: "pointer", fontSize: 14, fontWeight: 700, fontFamily: "inherit" }}>🔄 Reintentar</button>
       </div>
     </div>
   );
@@ -12736,13 +12840,13 @@ export default function App() {
         <PortalCliente usuario={sesion} tickets={tickets} setTickets={setTickets} avisos={avisos} usuarios={usuarios} setUsuarios={setUsuarios} zonas={zonas} propaganda={propaganda} perfilesPago={perfilesPago} />
       )}
       {sesion && sesion.rol === "secretario" && (
-        <PortalSecretario usuario={sesion} tickets={tickets} setTickets={setTickets} ordenes={ordenes} setOrdenes={setOrdenes} usuarios={usuarios} setUsuarios={setUsuarios} avisos={avisos} setAvisos={setAvisos} planes={planes} perfilesPago={perfilesPago} zonas={zonas} propaganda={propaganda} inventarioItems={inventarioItems} setInventarioItems={setInventarioItems} inventarioStock={inventarioStock} setInventarioStock={setInventarioStock} tabExterno={tabActual} setTabExterno={(t) => { setTabActual(t); try { localStorage.setItem("gc_last_tab", t); } catch {} }} />
+        <PortalSecretario onMetodosActualizados={recargarMetodosPago} usuario={sesion} tickets={tickets} setTickets={setTickets} ordenes={ordenes} setOrdenes={setOrdenes} usuarios={usuarios} setUsuarios={setUsuarios} avisos={avisos} setAvisos={setAvisos} planes={planes} perfilesPago={perfilesPago} zonas={zonas} propaganda={propaganda} inventarioItems={inventarioItems} setInventarioItems={setInventarioItems} inventarioStock={inventarioStock} setInventarioStock={setInventarioStock} tabExterno={tabActual} setTabExterno={(t) => { setTabActual(t); try { localStorage.setItem("gc_last_tab", t); } catch {} }} />
       )}
       {sesion && sesion.rol === "tecnico" && (
         <PortalTecnico usuario={sesion} ordenes={ordenes} setOrdenes={setOrdenes} tickets={tickets} setTickets={setTickets} zonas={zonas} usuarios={usuarios} setUsuarios={setUsuarios} inventarioItems={inventarioItems} setInventarioItems={setInventarioItems} inventarioStock={inventarioStock} setInventarioStock={setInventarioStock} tabExterno={tabActual} setTabExterno={(t) => { setTabActual(t); try { localStorage.setItem("gc_last_tab", t); } catch {} }} />
       )}
       {sesion && (sesion.rol === "admin" || sesion.rol === "superusuario" || sesion.rol === "jefe" || sesion.rol === "dueno") && (
-        <PortalAdmin usuarios={sesion.rol === "dueno" ? usuarios.filter(u => u.id === sesion.id || zonasDeUsuario(u).some(z => zonasDeUsuario(sesion).includes(z))) : usuarios} setUsuarios={setUsuarios} avisos={avisos} setAvisos={setAvisos} tickets={tickets} setTickets={setTickets} ordenes={sesion.rol === "dueno" ? ordenes.filter(o => zonasDeUsuario(sesion).includes(o.zonaId)) : ordenes} setOrdenes={setOrdenes} planes={planes} setPlanes={setPlanes} perfilesPago={perfilesPago} setPerfilesPago={setPerfilesPago} zonas={sesion.rol === "dueno" ? zonas.filter(z => zonasDeUsuario(sesion).includes(z.id)) : zonas} setZonas={setZonas} propaganda={propaganda} setPropaganda={setPropaganda} sesion={sesion} setSesion={setSesion} inventarioItems={inventarioItems} setInventarioItems={setInventarioItems} inventarioStock={inventarioStock} setInventarioStock={setInventarioStock} tabExterno={tabActual} setTabExterno={(t) => { setTabActual(t); try { localStorage.setItem("gc_last_tab", t); } catch {} }} />
+        <PortalAdmin onMetodosActualizados={recargarMetodosPago} usuarios={sesion.rol === "dueno" ? usuarios.filter(u => u.id === sesion.id || zonasDeUsuario(u).some(z => zonasDeUsuario(sesion).includes(z))) : usuarios} setUsuarios={setUsuarios} avisos={avisos} setAvisos={setAvisos} tickets={tickets} setTickets={setTickets} ordenes={sesion.rol === "dueno" ? ordenes.filter(o => zonasDeUsuario(sesion).includes(o.zonaId)) : ordenes} setOrdenes={setOrdenes} planes={planes} setPlanes={setPlanes} perfilesPago={perfilesPago} setPerfilesPago={setPerfilesPago} zonas={sesion.rol === "dueno" ? zonas.filter(z => zonasDeUsuario(sesion).includes(z.id)) : zonas} setZonas={setZonas} propaganda={propaganda} setPropaganda={setPropaganda} sesion={sesion} setSesion={setSesion} inventarioItems={inventarioItems} setInventarioItems={setInventarioItems} inventarioStock={inventarioStock} setInventarioStock={setInventarioStock} tabExterno={tabActual} setTabExterno={(t) => { setTabActual(t); try { localStorage.setItem("gc_last_tab", t); } catch {} }} />
       )}
     </div>
   );
