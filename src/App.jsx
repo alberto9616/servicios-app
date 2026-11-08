@@ -3694,7 +3694,12 @@ function TabOrdenes({ ordenes, setOrdenes, usuarios, setUsuarios, zonas, sesion,
   const [subTab, setSubTab] = useState("activas");
   const [filtroFecha, setFiltroFecha] = useState("");
   const [filtroTecnico, setFiltroTecnico] = useState("");
-  const [filtroZona, setFiltroZona] = useState("todas"); // solo aplica para admin/superusuario (sin zona fija)
+  const [filtroZona, setFiltroZona] = useState("todas");
+  const [busqueda, setBusqueda] = useState("");
+  const [busquedaAplicada, setBusquedaAplicada] = useState(""); // se aplica 0,25 s después de escribir
+  const [filtroTipo, setFiltroTipo] = useState("");
+  const [limite, setLimite] = useState(40); // cuántas tarjetas se dibujan a la vez
+  useEffect(() => { const t = setTimeout(() => setBusquedaAplicada(busqueda), 250); return () => clearTimeout(t); }, [busqueda]); // solo aplica para admin/superusuario (sin zona fija)
   const [editOrden, setEditOrden] = useState(null); // orden siendo editada
   const tecnicos = usuarios.filter(u => u.rol === "tecnico" && u.activo && (!sesion?.zonaId || zonasDeUsuario(u).includes(sesion.zonaId)));
 
@@ -3731,6 +3736,10 @@ function TabOrdenes({ ordenes, setOrdenes, usuarios, setUsuarios, zonas, sesion,
     } catch(e) { alert("Error al guardar: " + e.message); }
   };
   const ordenarPorFecha = arr => [...arr].sort((a, b) => (a.fecha || "").localeCompare(b.fecha || "") || (a.hora || "").localeCompare(b.hora || ""));
+  const normTxt = (t) => String(t ?? "").toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "");
+  const q = normTxt(busquedaAplicada).trim();
+  const ordenesBase = ordenes.filter(o => !(sesion?.zonaId && o.zonaId !== sesion.zonaId));
+  const tiposDisponibles = [...new Set(ordenesBase.map(o => o.tipo).filter(Boolean))].sort((a, b) => a.localeCompare(b, "es"));
   const ordenesFiltradas = ordenes.filter(o => {
     // Si sesion tiene zonaId (secretario o técnico), solo ve órdenes de su propia zona.
     // Admin/superusuario no tienen zonaId fijo de este tipo, así que pueden filtrar libremente por zona.
@@ -3738,14 +3747,54 @@ function TabOrdenes({ ordenes, setOrdenes, usuarios, setUsuarios, zonas, sesion,
     if (!sesion?.zonaId && filtroZona !== "todas" && o.zonaId !== filtroZona) return false;
     if (filtroFecha && o.fecha !== filtroFecha) return false;
     if (filtroTecnico && o.tecnicoId !== filtroTecnico) return false;
+    if (filtroTipo && o.tipo !== filtroTipo) return false;
+    if (q) {
+      const enDatos = normTxt(o.clienteNombre).includes(q) || normTxt(o.telefonoCliente).includes(q) || normTxt(o.direccion).includes(q);
+      const enNotas = subTab === "notas" && (o.notas || []).some(n => normTxt(n.texto).includes(q) || normTxt(n.tecnico).includes(q));
+      if (!enDatos && !enNotas) return false;
+    }
     return true;
   });
+  const hayFiltros = !!(busqueda || filtroTipo || filtroFecha || filtroTecnico || filtroZona !== "todas");
   const activas = ordenesFiltradas.filter(o => o.estado !== "Completada" && o.estado !== "Cancelada");
   const completadas = ordenesFiltradas.filter(o => o.estado === "Completada" || o.estado === "Cancelada");
   const hoyList = activas.filter(o => o.fecha === hoy);
   const mananaList = activas.filter(o => o.fecha === manana);
   const otrosList = activas.filter(o => o.fecha !== hoy && o.fecha !== manana);
-  const listaActual = subTab === "activas" ? ordenarPorFecha(activas) : subTab === "hoy" ? ordenarPorFecha(hoyList) : subTab === "manana" ? ordenarPorFecha(mananaList) : ordenarPorFecha(completadas);
+  const ultimaNota = (o) => Math.max(0, ...(o.notas || []).map(n => n.ts || 0));
+  const listaNotas = ordenesFiltradas.filter(o => (o.notas || []).length > 0).sort((a, b) => ultimaNota(b) - ultimaNota(a));
+  const listaActual = subTab === "notas" ? listaNotas : subTab === "activas" ? ordenarPorFecha(activas) : subTab === "hoy" ? ordenarPorFecha(hoyList) : subTab === "manana" ? ordenarPorFecha(mananaList) : ordenarPorFecha(completadas);
+  // Reinicia la paginación cuando cambia cualquier filtro
+  useEffect(() => { setLimite(40); }, [busquedaAplicada, filtroTipo, filtroFecha, filtroTecnico, filtroZona, subTab]);
+  const desglosePorTipo = q ? Object.entries(listaActual.reduce((acc, o) => { const t = o.tipo || "Sin tipo"; acc[t] = (acc[t] || 0) + 1; return acc; }, {})).sort((a, b) => b[1] - a[1]) : [];
+  const nombresTecnicos = (o) => (o.tecnicosIds?.length ? o.tecnicosIds : (o.tecnicoId ? [o.tecnicoId] : [])).map(id => usuarios.find(u => u.id === id)?.nombre).filter(Boolean).join(", ");
+  const renderNotasOrden = (o) => {
+    const notas = [...(o.notas || [])].sort((a, b) => (b.ts || 0) - (a.ts || 0));
+    return (
+      <div key={o.id} style={{ background: "#fff", border: "1px solid " + GC.border, borderRadius: 12, marginBottom: 10, overflow: "hidden" }}>
+        <div style={{ padding: "10px 14px", background: GC.bg2, borderBottom: "1px solid " + GC.border }}>
+          <div style={{ fontWeight: 800, color: GC.ink, fontSize: 14 }}>{o.clienteNombre}</div>
+          <div style={{ fontSize: 12, color: GC.ink3, marginTop: 2 }}>
+            {o.tipo} · {o.fecha}{o.estado ? " · " + o.estado : ""}{nombresTecnicos(o) ? " · 🔧 " + nombresTecnicos(o) : ""}
+          </div>
+        </div>
+        <div style={{ padding: "6px 14px" }}>
+          {notas.map((n, i) => (
+            <div key={i} style={{ padding: "8px 0", borderTop: i ? "1px dashed " + GC.border : "none", fontSize: 13 }}>
+              <div style={{ display: "flex", justifyContent: "space-between", gap: 8, fontSize: 11, color: GC.ink3, marginBottom: 3 }}>
+                <span style={{ fontWeight: 700 }}>
+                  🔧 {n.tecnico || nombresTecnicos(o) || "Técnico"}
+                  {n.tipo === "sugerencia" && <span style={{ marginLeft: 6, background: "#fef3c7", color: "#b45309", borderRadius: 10, padding: "1px 7px" }}>Sugerencia</span>}
+                </span>
+                <span>{formatTime(n.ts)}</span>
+              </div>
+              <div style={{ color: GC.ink }}>{n.texto}</div>
+            </div>
+          ))}
+        </div>
+      </div>
+    );
+  };
   const OrdenCardSec = ({ o }) => {
     const [abierta, setAbierta] = useState(false);
     const tecnicos_asignados = Array.isArray(o.tecnicosIds) && o.tecnicosIds.length > 0
@@ -3956,11 +4005,18 @@ function TabOrdenes({ ordenes, setOrdenes, usuarios, setUsuarios, zonas, sesion,
         </div>
       )}
       <div style={{ display: "flex", gap: 6, marginBottom: 14, flexWrap: "wrap" }}>
-        {[["activas","Todas activas"],["hoy","Hoy"],["manana","Mañana"],["historial","Historial"]].map(([k,l]) => (
+        {[["activas","Todas activas"],["hoy","Hoy"],["manana","Mañana"],["historial","Historial"],["notas","📝 Notas de técnicos"]].map(([k,l]) => (
           <button key={k} onClick={() => setSubTab(k)} style={{ padding: "6px 14px", borderRadius: 8, border: "none", cursor: "pointer", background: subTab === k ? "#0ea5e9" : "#f1f5f9", color: subTab === k ? "#fff" : "#475569", fontWeight: 600, fontSize: 13 }}>{l}</button>
         ))}
       </div>
       <div style={{ display: "flex", gap: 8, marginBottom: 14, flexWrap: "wrap" }}>
+        <Inp value={busqueda} onChange={e => setBusqueda(e.target.value)}
+          placeholder={subTab === "notas" ? "🔍 Buscar por cliente, técnico o texto de la nota..." : "🔍 Buscar por nombre, teléfono o dirección..."}
+          style={{ flex: 1, minWidth: 220 }} />
+        <Sel value={filtroTipo} onChange={e => setFiltroTipo(e.target.value)} style={{ width: "auto", minWidth: 150 }}>
+          <option value="">Todos los tipos de orden</option>
+          {tiposDisponibles.map(t => <option key={t} value={t}>{t}</option>)}
+        </Sel>
         <Inp type="date" value={filtroFecha} onChange={e => setFiltroFecha(e.target.value)} style={{ width: "auto" }} />
         {!sesion?.zonaId && (
           <Sel value={filtroZona} onChange={e => setFiltroZona(e.target.value)} style={{ width: "auto", minWidth: 140 }}>
@@ -3972,12 +4028,33 @@ function TabOrdenes({ ordenes, setOrdenes, usuarios, setUsuarios, zonas, sesion,
           <option value="">Todos los técnicos</option>
           {tecnicos.map(t => <option key={t.id} value={t.id}>{t.nombre}</option>)}
         </Sel>
-        {(filtroFecha || filtroTecnico || filtroZona !== "todas") && <button onClick={() => { setFiltroFecha(""); setFiltroTecnico(""); setFiltroZona("todas"); }} style={{ background: GC.bg3, border: "none", borderRadius: 8, padding: "6px 12px", cursor: "pointer", fontSize: 13 }}>✕ Limpiar</button>}
+        {(filtroFecha || filtroTecnico || filtroZona !== "todas" || busqueda || filtroTipo) && <button onClick={() => { setFiltroFecha(""); setFiltroTecnico(""); setFiltroZona("todas"); setBusqueda(""); setFiltroTipo(""); }} style={{ background: GC.bg3, border: "none", borderRadius: 8, padding: "6px 12px", cursor: "pointer", fontSize: 13 }}>✕ Limpiar</button>}
+      </div>
+      {/* Contador de órdenes */}
+      <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap", marginBottom: 10, fontSize: 12, color: GC.ink3 }}>
+        <span style={{ background: GC.bg3, borderRadius: 20, padding: "3px 10px", fontWeight: 700, color: GC.ink2 }}>
+          📋 {listaActual.length.toLocaleString("es-CO")} {listaActual.length === 1 ? "orden" : "órdenes"}
+        </span>
+        {hayFiltros && <span>de {ordenesBase.length.toLocaleString("es-CO")} en total</span>}
+        {desglosePorTipo.map(([tipo, n]) => (
+          <span key={tipo} style={{ background: "#e0f2fe", color: "#075985", borderRadius: 20, padding: "2px 9px", fontWeight: 600 }}>{tipo}: {n}</span>
+        ))}
       </div>
       <div>
         {listaActual.length === 0 ? (
-          <div style={{ textAlign: "center", color: GC.ink4, padding: 40 }}>Sin órdenes activas.</div>
-        ) : listaActual.map(o => <OrdenCardSec key={o.id} o={o} />)}
+          <div style={{ textAlign: "center", color: GC.ink4, padding: 40 }}>
+            {hayFiltros ? "No hay órdenes con esos filtros." : subTab === "notas" ? "Ninguna orden tiene notas de técnicos todavía." : subTab === "historial" ? "El historial está vacío." : "Sin órdenes activas."}
+          </div>
+        ) : subTab === "notas"
+          ? listaActual.slice(0, limite).map(o => renderNotasOrden(o))
+          : listaActual.slice(0, limite).map(o => <OrdenCardSec key={o.id} o={o} />)}
+        {listaActual.length > limite && (
+          <div style={{ textAlign: "center", padding: 14 }}>
+            <button onClick={() => setLimite(l => l + 40)} style={{ background: GC.bg3, border: "none", borderRadius: 8, padding: "9px 18px", cursor: "pointer", fontWeight: 700, fontSize: 13, color: GC.ink2 }}>
+              Mostrar más ({(listaActual.length - limite).toLocaleString("es-CO")} restantes)
+            </button>
+          </div>
+        )}
       </div>
 
       {/* ── Modal editar orden ── */}
@@ -6725,16 +6802,22 @@ function SeccionEmitidas({ usuario, facturas, setFacturas, facturasHistoricas = 
       </div>
 
       {/* Botón rápido exportar morosos */}
-      {morosos > 0 && (
-        <div style={{ display: "flex", justifyContent: "flex-end", marginBottom: 10 }}>
+      <div style={{ display: "flex", justifyContent: "flex-end", gap: 8, flexWrap: "wrap", marginBottom: 10 }}>
+        <button onClick={() => {
+          const n = exportarDeudores(facturasHistoricas, facturas, usuarios, new Date().getFullYear(), new Date().getMonth() + 1, zonaFiltroActiva);
+          if (n) alert(`✅ Excel generado: ${n} cliente${n !== 1 ? "s" : ""} con una o más facturas pendientes.`);
+        }} style={{ background: "#fffbeb", color: "#b45309", border: "1px solid #fde68a", borderRadius: 9, padding: "8px 16px", cursor: "pointer", fontWeight: 700, fontSize: 13, fontFamily: "inherit", display: "flex", alignItems: "center", gap: 6 }}>
+          📥 Excel de deudores
+        </button>
+        {morosos > 0 && (
           <button onClick={() => {
             const n = exportarMorosos(facturasHistoricas, facturas, usuarios, zonas, new Date().getFullYear(), new Date().getMonth() + 1, zonaFiltroActiva);
             if (n) alert(`✅ Excel generado con ${n} clientes morosos.`);
           }} style={{ background: "#fef2f2", color: GC.danger, border: "1px solid #fecaca", borderRadius: 9, padding: "8px 16px", cursor: "pointer", fontWeight: 700, fontSize: 13, fontFamily: "inherit", display: "flex", alignItems: "center", gap: 6 }}>
             📊 Exportar {morosos} morosos a Excel
           </button>
-        </div>
-      )}
+        )}
+      </div>
 
       {/* Filtros lista */}
       <div style={{ display: "flex", gap: 8, marginBottom: 12, flexWrap: "wrap" }}>
@@ -10820,6 +10903,97 @@ function PanelMetodosPago({ usuario, zonas, onActualizar }) {
       </div>
     </div>
   );
+}
+
+// ══════════════════════════════════════════════════════════════
+// EXCEL DE DEUDORES — todo cliente que debe UNA factura o más
+// Columnas: Nombre, Cédula, Celular, Cuánto debe. Con filtros de Excel y respetando la zona activa.
+// (Misma regla de deuda que la tarjeta "Morosos": hasta el mes actual, sin anuladas, sin cuotas de equipo, solo clientes activos.)
+// ══════════════════════════════════════════════════════════════
+function calcularDeudores(facturasHistoricas, facturasMes, usuarios, anioActual, mesActual, zonaFiltroActiva = null) {
+  const porId = new Map();
+  [...facturasHistoricas, ...facturasMes].forEach(f => { if (!porId.has(f.id)) porId.set(f.id, f); });
+  const usuariosPorId = new Map(usuarios.map(u => [u.id, u]));
+  const deudas = new Map();
+  porId.forEach(f => {
+    const cli = usuariosPorId.get(f.clienteId);
+    if (zonaFiltroActiva && (cli ? cli.zonaId : f.zonaId) !== zonaFiltroActiva) return;
+    if (f.tipo === "equipo" || f.estado === "Anulada" || f.estado === "Pagado" || !(f.saldoPendiente > 0)) return;
+    if (!(f.anio < anioActual || (f.anio === anioActual && f.mes <= mesActual))) return;
+    if (cli?.activo === false) return;
+    let d = deudas.get(f.clienteId);
+    if (!d) {
+      d = { nombre: cli?.nombre || f.clienteNombre || "", cedula: cli?.cedula || f.clienteCedula || "", celular: cli?.telefono || cli?.telefono2 || "", debe: 0, facturas: 0 };
+      deudas.set(f.clienteId, d);
+    }
+    d.debe += f.saldoPendiente;
+    d.facturas += 1;
+  });
+  return [...deudas.values()].sort((a, b) => b.debe - a.debe);
+}
+
+// Construye un .xlsx (sin librerías): encabezado con color, ancho de columnas, filtros, fila fija y moneda
+function construirXlsxBytes(nombreHoja, encabezados, filas, anchos, columnaMoneda) {
+  const enc = new TextEncoder();
+  const esc = v => String(v ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+  const col = c => String.fromCharCode(65 + c);
+  const ultima = col(encabezados.length - 1) + (filas.length + 1);
+  const celda = (v, r, c, estilo) => {
+    const ref = col(c) + (r + 1);
+    if (typeof v === "number") return `<c r="${ref}"${estilo != null ? ` s="${estilo}"` : ""}><v>${v}</v></c>`;
+    return `<c r="${ref}"${estilo != null ? ` s="${estilo}"` : ""} t="inlineStr"><is><t xml:space="preserve">${esc(v)}</t></is></c>`;
+  };
+  const filasXml = [encabezados, ...filas].map((fila, r) =>
+    `<row r="${r + 1}">${fila.map((v, c) => celda(v, r, c, r === 0 ? 1 : (c === columnaMoneda ? 2 : null))).join("")}</row>`).join("");
+  const cabecera = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>';
+  const NS = 'xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"';
+  const archivos = {
+    "[Content_Types].xml": `${cabecera}<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/><Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/></Types>`,
+    "_rels/.rels": `${cabecera}<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>`,
+    "xl/workbook.xml": `${cabecera}<workbook ${NS} xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="${esc(nombreHoja)}" sheetId="1" r:id="rId1"/></sheets><definedNames><definedName name="_xlnm._FilterDatabase" localSheetId="0" hidden="1">'${esc(nombreHoja)}'!$A$1:$${ultima.replace(/^([A-Z]+)(\d+)$/, "$1$$$2")}</definedName></definedNames></workbook>`,
+    "xl/_rels/workbook.xml.rels": `${cabecera}<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/></Relationships>`,
+    "xl/styles.xml": `${cabecera}<styleSheet ${NS}><numFmts count="1"><numFmt numFmtId="164" formatCode="&quot;$&quot;#,##0"/></numFmts><fonts count="2"><font><sz val="11"/><name val="Calibri"/></font><font><b/><sz val="11"/><color rgb="FFFFFFFF"/><name val="Calibri"/></font></fonts><fills count="3"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill><fill><patternFill patternType="solid"><fgColor rgb="FF16A34A"/><bgColor indexed="64"/></patternFill></fill></fills><borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders><cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs><cellXfs count="3"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/><xf numFmtId="0" fontId="1" fillId="2" borderId="0" xfId="0" applyFont="1" applyFill="1"/><xf numFmtId="164" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/></cellXfs><cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles></styleSheet>`,
+    "xl/worksheets/sheet1.xml": `${cabecera}<worksheet ${NS}><sheetViews><sheetView workbookViewId="0"><pane ySplit="1" topLeftCell="A2" activePane="bottomLeft" state="frozen"/></sheetView></sheetViews><cols>${anchos.map((w, i) => `<col min="${i + 1}" max="${i + 1}" width="${w}" customWidth="1"/>`).join("")}</cols><sheetData>${filasXml}</sheetData><autoFilter ref="A1:${ultima}"/></worksheet>`,
+  };
+  const u16 = n => [n & 255, (n >>> 8) & 255];
+  const u32 = n => [n & 255, (n >>> 8) & 255, (n >>> 16) & 255, (n >>> 24) & 255];
+  const tabla = new Uint32Array(256).map((_, i) => { let v = i; for (let j = 0; j < 8; j++) v = v & 1 ? 0xEDB88320 ^ (v >>> 1) : v >>> 1; return v >>> 0; });
+  const crc32 = datos => { let c = 0xFFFFFFFF; for (const b of datos) c = tabla[(c ^ b) & 255] ^ (c >>> 8); return (c ^ 0xFFFFFFFF) >>> 0; };
+  const ahora = new Date();
+  const dosFecha = ((ahora.getFullYear() - 1980) << 9) | ((ahora.getMonth() + 1) << 5) | ahora.getDate();
+  const dosHora = (ahora.getHours() << 11) | (ahora.getMinutes() << 5) | (ahora.getSeconds() >> 1);
+  const locales = [], centrales = []; let desplazamiento = 0;
+  for (const [nombre, texto] of Object.entries(archivos)) {
+    const nom = enc.encode(nombre), datos = enc.encode(texto), crc = crc32(datos);
+    const local = new Uint8Array([0x50, 0x4B, 0x03, 0x04, ...u16(20), ...u16(0x0800), ...u16(0), ...u16(dosHora), ...u16(dosFecha), ...u32(crc), ...u32(datos.length), ...u32(datos.length), ...u16(nom.length), ...u16(0), ...nom, ...datos]);
+    const central = new Uint8Array([0x50, 0x4B, 0x01, 0x02, ...u16(20), ...u16(20), ...u16(0x0800), ...u16(0), ...u16(dosHora), ...u16(dosFecha), ...u32(crc), ...u32(datos.length), ...u32(datos.length), ...u16(nom.length), ...u16(0), ...u16(0), ...u16(0), ...u16(0), ...u32(0), ...u32(desplazamiento), ...nom]);
+    locales.push(local); centrales.push(central); desplazamiento += local.length;
+  }
+  const tamCentral = centrales.reduce((a, c) => a + c.length, 0);
+  const fin = new Uint8Array([0x50, 0x4B, 0x05, 0x06, ...u16(0), ...u16(0), ...u16(centrales.length), ...u16(centrales.length), ...u32(tamCentral), ...u32(desplazamiento), ...u16(0)]);
+  const total = new Uint8Array(desplazamiento + tamCentral + fin.length);
+  let pos = 0;
+  for (const p of [...locales, ...centrales, fin]) { total.set(p, pos); pos += p.length; }
+  return total;
+}
+
+function exportarDeudores(facturasHistoricas, facturasMes, usuarios, anioActual, mesActual, zonaFiltroActiva = null) {
+  const deudores = calcularDeudores(facturasHistoricas, facturasMes, usuarios, anioActual, mesActual, zonaFiltroActiva);
+  if (deudores.length === 0) { alert("No hay clientes con facturas pendientes para exportar."); return 0; }
+  const bytes = construirXlsxBytes(
+    "Deudores",
+    ["Nombre", "Cédula", "Celular", "Cuánto debe"],
+    deudores.map(d => [d.nombre, String(d.cedula ?? ""), String(d.celular ?? ""), Math.round(d.debe)]),
+    [42, 16, 16, 18],
+    3
+  );
+  const blob = new Blob([bytes], { type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" });
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob);
+  a.download = `deudores_gchogar_${fechaLocal()}.xlsx`;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+  return deudores.length;
 }
 
 // ══════════════════════════════════════════════════════════════
