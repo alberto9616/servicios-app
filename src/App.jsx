@@ -3698,6 +3698,7 @@ function TabOrdenes({ ordenes, setOrdenes, usuarios, setUsuarios, zonas, sesion,
   const [busqueda, setBusqueda] = useState("");
   const [busquedaAplicada, setBusquedaAplicada] = useState(""); // se aplica 0,25 s después de escribir
   const [filtroTipo, setFiltroTipo] = useState("");
+  const [modoNotas, setModoNotas] = useState("todas"); // todas | sugerencias | nuevas
   const [limite, setLimite] = useState(40); // cuántas tarjetas se dibujan a la vez
   useEffect(() => { const t = setTimeout(() => setBusquedaAplicada(busqueda), 250); return () => clearTimeout(t); }, [busqueda]); // solo aplica para admin/superusuario (sin zona fija)
   const [editOrden, setEditOrden] = useState(null); // orden siendo editada
@@ -3762,35 +3763,68 @@ function TabOrdenes({ ordenes, setOrdenes, usuarios, setUsuarios, zonas, sesion,
   const mananaList = activas.filter(o => o.fecha === manana);
   const otrosList = activas.filter(o => o.fecha !== hoy && o.fecha !== manana);
   const ultimaNota = (o) => Math.max(0, ...(o.notas || []).map(n => n.ts || 0));
-  const listaNotas = ordenesFiltradas.filter(o => (o.notas || []).length > 0).sort((a, b) => ultimaNota(b) - ultimaNota(a));
+  const conNotas = ordenesFiltradas.filter(o => (o.notas || []).length > 0);
+  const tieneSug = o => (o.notas || []).some(n => n.tipo === "sugerencia");
+  const tieneSugNueva = o => (o.notas || []).some(n => n.tipo === "sugerencia" && !n.leida);
+  const nSugerencias = conNotas.filter(tieneSug).length;
+  const nSugNuevas = conNotas.filter(tieneSugNueva).length;
+  const listaNotas = conNotas
+    .filter(o => modoNotas === "nuevas" ? tieneSugNueva(o) : modoNotas === "sugerencias" ? tieneSug(o) : true)
+    .sort((a, b) => ultimaNota(b) - ultimaNota(a));
   const listaActual = subTab === "notas" ? listaNotas : subTab === "activas" ? ordenarPorFecha(activas) : subTab === "hoy" ? ordenarPorFecha(hoyList) : subTab === "manana" ? ordenarPorFecha(mananaList) : ordenarPorFecha(completadas);
   // Reinicia la paginación cuando cambia cualquier filtro
-  useEffect(() => { setLimite(40); }, [busquedaAplicada, filtroTipo, filtroFecha, filtroTecnico, filtroZona, subTab]);
+  useEffect(() => { setLimite(40); }, [busquedaAplicada, filtroTipo, filtroFecha, filtroTecnico, filtroZona, subTab, modoNotas]);
   const desglosePorTipo = q ? Object.entries(listaActual.reduce((acc, o) => { const t = o.tipo || "Sin tipo"; acc[t] = (acc[t] || 0) + 1; return acc; }, {})).sort((a, b) => b[1] - a[1]) : [];
   const nombresTecnicos = (o) => (o.tecnicosIds?.length ? o.tecnicosIds : (o.tecnicoId ? [o.tecnicoId] : [])).map(id => usuarios.find(u => u.id === id)?.nombre).filter(Boolean).join(", ");
+  const marcarLeidas = async (o) => {
+    const notasAct = (o.notas || []).map(n => n.tipo === "sugerencia" && !n.leida ? { ...n, leida: true } : n);
+    try {
+      await db.agregarNotaOrden(o.id, notasAct);
+      setOrdenes(prev => prev.map(x => x.id === o.id ? { ...x, notas: notasAct } : x));
+    } catch (e) { alert("No se pudo marcar como leída: " + (e.message || e)); }
+  };
+  const verOrdenCompleta = (o) => {
+    setBusqueda(o.clienteNombre || ""); setBusquedaAplicada(o.clienteNombre || "");
+    setFiltroTipo(""); setFiltroFecha(""); setFiltroTecnico(""); setFiltroZona("todas");
+    setSubTab(o.estado === "Completada" || o.estado === "Cancelada" ? "historial" : "activas");
+    window.scrollTo({ top: 0, behavior: "smooth" });
+  };
   const renderNotasOrden = (o) => {
     const notas = [...(o.notas || [])].sort((a, b) => (b.ts || 0) - (a.ts || 0));
+    const nuevas = notas.filter(n => n.tipo === "sugerencia" && !n.leida).length;
     return (
-      <div key={o.id} style={{ background: "#fff", border: "1px solid " + GC.border, borderRadius: 12, marginBottom: 10, overflow: "hidden" }}>
-        <div style={{ padding: "10px 14px", background: GC.bg2, borderBottom: "1px solid " + GC.border }}>
-          <div style={{ fontWeight: 800, color: GC.ink, fontSize: 14 }}>{o.clienteNombre}</div>
-          <div style={{ fontSize: 12, color: GC.ink3, marginTop: 2 }}>
-            {o.tipo} · {o.fecha}{o.estado ? " · " + o.estado : ""}{nombresTecnicos(o) ? " · 🔧 " + nombresTecnicos(o) : ""}
+      <div key={o.id} style={{ background: "#fff", border: "1px solid " + (nuevas ? "#f59e0b" : GC.border), borderRadius: 12, marginBottom: 10, overflow: "hidden" }}>
+        <div style={{ padding: "10px 14px", background: nuevas ? "#fffbeb" : GC.bg2, borderBottom: "1px solid " + GC.border, display: "flex", justifyContent: "space-between", gap: 10, flexWrap: "wrap", alignItems: "center" }}>
+          <div>
+            <div style={{ fontWeight: 800, color: GC.ink, fontSize: 14 }}>{o.clienteNombre}</div>
+            <div style={{ fontSize: 12, color: GC.ink3, marginTop: 2 }}>
+              {o.tipo} · {o.fecha}{o.estado ? " · " + o.estado : ""}{nombresTecnicos(o) ? " · 🔧 " + nombresTecnicos(o) : ""}
+            </div>
+          </div>
+          <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+            {nuevas > 0 && (
+              <button onClick={() => marcarLeidas(o)} style={{ background: "#fef3c7", color: "#92400e", border: "1px solid #f59e0b", borderRadius: 8, padding: "5px 10px", cursor: "pointer", fontSize: 12, fontWeight: 700 }}>✅ Marcar como leída</button>
+            )}
+            <button onClick={() => verOrdenCompleta(o)} style={{ background: GC.bg3, color: GC.ink2, border: "none", borderRadius: 8, padding: "5px 10px", cursor: "pointer", fontSize: 12, fontWeight: 700 }}>📂 Ver orden completa</button>
           </div>
         </div>
         <div style={{ padding: "6px 14px" }}>
-          {notas.map((n, i) => (
-            <div key={i} style={{ padding: "8px 0", borderTop: i ? "1px dashed " + GC.border : "none", fontSize: 13 }}>
-              <div style={{ display: "flex", justifyContent: "space-between", gap: 8, fontSize: 11, color: GC.ink3, marginBottom: 3 }}>
-                <span style={{ fontWeight: 700 }}>
-                  🔧 {n.tecnico || nombresTecnicos(o) || "Técnico"}
-                  {n.tipo === "sugerencia" && <span style={{ marginLeft: 6, background: "#fef3c7", color: "#b45309", borderRadius: 10, padding: "1px 7px" }}>Sugerencia</span>}
-                </span>
-                <span>{formatTime(n.ts)}</span>
+          {notas.map((n, i) => {
+            const esSug = n.tipo === "sugerencia";
+            return (
+              <div key={i} style={{ padding: "8px 8px", margin: "4px 0", borderRadius: 8, background: esSug ? "#fffbeb" : "transparent", border: esSug ? "1px solid #fde68a" : "none", fontSize: 13 }}>
+                <div style={{ display: "flex", justifyContent: "space-between", gap: 8, fontSize: 11, color: GC.ink3, marginBottom: 3 }}>
+                  <span style={{ fontWeight: 700 }}>
+                    🔧 {n.tecnico || nombresTecnicos(o) || "Técnico"}
+                    {esSug && <span style={{ marginLeft: 6, background: "#fef3c7", color: "#b45309", borderRadius: 10, padding: "1px 7px" }}>💡 Sugerencia</span>}
+                    {esSug && !n.leida && <span style={{ marginLeft: 6, background: "#dc2626", color: "#fff", borderRadius: 10, padding: "1px 7px" }}>NUEVA</span>}
+                  </span>
+                  <span>{formatTime(n.ts)}</span>
+                </div>
+                <div style={{ color: GC.ink }}>{n.texto}</div>
               </div>
-              <div style={{ color: GC.ink }}>{n.texto}</div>
-            </div>
-          ))}
+            );
+          })}
         </div>
       </div>
     );
@@ -3986,7 +4020,12 @@ function TabOrdenes({ ordenes, setOrdenes, usuarios, setUsuarios, zonas, sesion,
     );
   };
   // Contar sugerencias no leídas en todas las órdenes
-  const totalSugerenciasNoLeidas = ordenes.reduce((acc, o) =>
+  const verSugerencias = () => {
+    setSubTab("notas"); setModoNotas("nuevas");
+    setBusqueda(""); setBusquedaAplicada(""); setFiltroTipo(""); setFiltroFecha(""); setFiltroTecnico(""); setFiltroZona("todas");
+    window.scrollTo({ top: 0, behavior: "smooth" });
+  };
+  const totalSugerenciasNoLeidas = ordenesBase.reduce((acc, o) =>
     acc + (o.notas || []).filter(n => n.tipo === "sugerencia" && !n.leida).length, 0
   );
 
@@ -3994,14 +4033,15 @@ function TabOrdenes({ ordenes, setOrdenes, usuarios, setUsuarios, zonas, sesion,
     <div>
       {/* Banner de sugerencias pendientes */}
       {totalSugerenciasNoLeidas > 0 && (
-        <div style={{ background: "#fffbeb", border: "1px solid #f59e0b", borderRadius: 10, padding: "10px 14px", marginBottom: 14, display: "flex", alignItems: "center", gap: 10 }}>
+        <div onClick={verSugerencias} style={{ background: "#fffbeb", border: "1px solid #f59e0b", borderRadius: 10, padding: "10px 14px", marginBottom: 14, display: "flex", alignItems: "center", gap: 10, cursor: "pointer" }}>
           <span style={{ fontSize: 20 }}>💬</span>
           <div style={{ flex: 1 }}>
             <div style={{ fontWeight: 700, color: "#92400e", fontSize: 14 }}>
               {totalSugerenciasNoLeidas} sugerencia{totalSugerenciasNoLeidas > 1 ? "s" : ""} nueva{totalSugerenciasNoLeidas > 1 ? "s" : ""} de técnicos
             </div>
-            <div style={{ fontSize: 12, color: "#b45309" }}>Abre las órdenes marcadas para ver los detalles y corregir la información.</div>
+            <div style={{ fontSize: 12, color: "#b45309" }}>Toca aquí para leerlas, marcarlas como leídas o abrir la orden y corregir la información.</div>
           </div>
+          <span style={{ background: "#f59e0b", color: "#fff", borderRadius: 8, padding: "6px 12px", fontWeight: 700, fontSize: 12, whiteSpace: "nowrap" }}>👀 Ver sugerencias</span>
         </div>
       )}
       <div style={{ display: "flex", gap: 6, marginBottom: 14, flexWrap: "wrap" }}>
@@ -4030,6 +4070,16 @@ function TabOrdenes({ ordenes, setOrdenes, usuarios, setUsuarios, zonas, sesion,
         </Sel>
         {(filtroFecha || filtroTecnico || filtroZona !== "todas" || busqueda || filtroTipo) && <button onClick={() => { setFiltroFecha(""); setFiltroTecnico(""); setFiltroZona("todas"); setBusqueda(""); setFiltroTipo(""); }} style={{ background: GC.bg3, border: "none", borderRadius: 8, padding: "6px 12px", cursor: "pointer", fontSize: 13 }}>✕ Limpiar</button>}
       </div>
+      {subTab === "notas" && (
+        <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginBottom: 10 }}>
+          {[["todas", "📝 Todas las notas", conNotas.length], ["sugerencias", "💡 Solo sugerencias", nSugerencias], ["nuevas", "🆕 Sugerencias sin leer", nSugNuevas]].map(([k2, l, n]) => (
+            <button key={k2} onClick={() => setModoNotas(k2)}
+              style={{ padding: "5px 12px", borderRadius: 20, border: "1px solid " + (modoNotas === k2 ? "#0ea5e9" : GC.border), background: modoNotas === k2 ? "#e0f2fe" : "#fff", color: modoNotas === k2 ? "#075985" : GC.ink2, cursor: "pointer", fontSize: 12, fontWeight: 700 }}>
+              {l} ({n})
+            </button>
+          ))}
+        </div>
+      )}
       {/* Contador de órdenes */}
       <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap", marginBottom: 10, fontSize: 12, color: GC.ink3 }}>
         <span style={{ background: GC.bg3, borderRadius: 20, padding: "3px 10px", fontWeight: 700, color: GC.ink2 }}>
@@ -4043,7 +4093,7 @@ function TabOrdenes({ ordenes, setOrdenes, usuarios, setUsuarios, zonas, sesion,
       <div>
         {listaActual.length === 0 ? (
           <div style={{ textAlign: "center", color: GC.ink4, padding: 40 }}>
-            {hayFiltros ? "No hay órdenes con esos filtros." : subTab === "notas" ? "Ninguna orden tiene notas de técnicos todavía." : subTab === "historial" ? "El historial está vacío." : "Sin órdenes activas."}
+            {hayFiltros ? "No hay órdenes con esos filtros." : subTab === "notas" ? (modoNotas === "nuevas" ? "No hay sugerencias sin leer. ✅" : modoNotas === "sugerencias" ? "Ninguna orden tiene sugerencias de técnicos." : "Ninguna orden tiene notas de técnicos todavía.") : subTab === "historial" ? "El historial está vacío." : "Sin órdenes activas."}
           </div>
         ) : subTab === "notas"
           ? listaActual.slice(0, limite).map(o => renderNotasOrden(o))
@@ -4773,9 +4823,10 @@ function ReciboImprimible({ factura, abonos, nombreEmpresa, telefono, telefono2,
   };
 
   // Dos columnas izq/der — total COLS chars
+  // El valor de la derecha tiene prioridad (no se recorta: ej. "12/11/2026 08:20 AM"); si no cabe, se acorta el texto de la izquierda
   const cols = (izq, der) => {
-    const l = String(izq).slice(0, COLS - 8);
-    const r = String(der).slice(0, 12);
+    const r = String(der).slice(0, COLS - 2);
+    const l = String(izq).slice(0, Math.max(1, COLS - r.length - 1));
     const espacio = Math.max(1, COLS - l.length - r.length);
     return l + " ".repeat(espacio) + r + LF;
   };
