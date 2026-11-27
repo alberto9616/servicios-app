@@ -576,7 +576,7 @@ const db = {
     const { error: pErr } = await sb.from("equipos_planes").update({ aplazamiento_usado: true }).eq("id", plan.id);
     if (pErr) throw pErr;
   },
-  async buscarFacturasPorNombre(q, zonaId = null) {
+  async buscarFacturasPorNombre(q, zonaId = null, clienteIds = []) {
     if (!q || q.trim().length < 2) return [];
     const term = q.trim().replace(/\s+/g, " ");
     const palabras = term.split(" ").filter(w => w.length >= 2);
@@ -602,11 +602,16 @@ const db = {
     // (una consulta ilike por palabra). Esto da buen "recall" aunque el usuario escriba solo
     // el primer nombre y el apellido, se salte un segundo nombre, o los escriba en otro orden.
     const palabrasNombre = palabras.length ? palabras : [term];
-    const [porNombreGrupos, porCedula] = await Promise.all([
+    // Además de buscar por el nombre que quedó escrito en la factura, se buscan las facturas por cliente_id
+    // de los clientes cuyo nombre/cédula coincide. Así aparecen aunque la factura tenga un nombre distinto
+    // (cliente renombrado, error de digitación, etc.) y no queden "invisibles" frente al aviso de deuda.
+    const idsCli = [...new Set((clienteIds || []).filter(Boolean))].slice(0, 40);
+    const [porNombreGrupos, porCedula, porClienteId] = await Promise.all([
       Promise.all(palabrasNombre.map(w =>
         fetchAll(aplicarZona(sb.from("facturas").select("*").ilike("cliente_nombre", `%${w}%`)))
       )),
       fetchAll(aplicarZona(sb.from("facturas").select("*").ilike("cliente_cedula", `%${term.replace(/\s+/g, "")}%`))),
+      idsCli.length ? fetchAll(aplicarZona(sb.from("facturas").select("*").in("cliente_id", idsCli))) : Promise.resolve([]),
     ]);
     const porNombre = porNombreGrupos.flat();
     const combined = [...porNombre, ...porCedula];
@@ -615,8 +620,12 @@ const db = {
     // Filtro final más estricto en el cliente: exige que TODAS las palabras escritas coincidan
     // (en cualquier orden, tolerando tildes y pequeños errores de tipeo) contra el nombre,
     // o que la cédula coincida directamente.
-    return candidatos
-      .filter(r => coincideBusqueda(term, r.cliente_nombre) || norm(r.cliente_cedula || "").includes(norm(term).replace(/\s+/g, "")))
+    const filtrados = candidatos
+      .filter(r => coincideBusqueda(term, r.cliente_nombre) || norm(r.cliente_cedula || "").includes(norm(term).replace(/\s+/g, "")));
+    // Las encontradas por cliente_id ya son del cliente correcto: se agregan sin el filtro de nombre
+    const vistos = new Set(filtrados.map(r => r.id));
+    for (const r of porClienteId) { if (!vistos.has(r.id)) { vistos.add(r.id); filtrados.push(r); } }
+    return filtrados
       .map(mapFactura)
       .sort((a, b) => (b.anio * 12 + b.mes) - (a.anio * 12 + a.mes));
   },
@@ -957,6 +966,49 @@ const db = {
     return { id: data.id, tipo: data.tipo, concepto: data.concepto, monto: Number(data.monto), fecha: data.fecha, registradoPor: data.registrado_por, observacion: data.observacion || "", creadoEn: data.created_at, zonaId: data.zona_id };
   },
   async deleteMovimientoCaja(id) { const { error } = await sb.from("caja_movimientos").delete().eq("id", id); if (error) throw error; },
+  // Editar un abono existente (monto, fecha, método, observación)
+  async editarAbono(id, campos) {
+    const { error } = await sb.from("abonos").update(campos).eq("id", id);
+    if (error) throw error;
+  },
+  // Eliminar un solo abono
+  async eliminarAbono(id) {
+    const { error } = await sb.from("abonos").delete().eq("id", id);
+    if (error) throw error;
+  },
+  // Recalcula saldo, estado, fecha y método de pago de una factura a partir de sus abonos reales.
+  // saldo = monto − descuento de pronto pago − suma de abonos (misma fórmula que al registrar un pago).
+  // Si ya no quedan abonos, también se quita el descuento de pronto pago que se había aplicado con ellos.
+  async recalcularFacturaDesdeAbonos(facturaId, nota = null) {
+    const { data: fac, error: e1 } = await sb.from("facturas").select("monto, descuento_pronto_pago, estado, notas").eq("id", facturaId).single();
+    if (e1) throw e1;
+    if (fac.estado === "Anulada") throw new Error("La factura está anulada: no se pueden modificar sus abonos.");
+    const { data: abs, error: e2 } = await sb.from("abonos").select("monto, fecha, metodo_pago, created_at")
+      .eq("factura_id", facturaId).order("fecha", { ascending: false }).order("created_at", { ascending: false });
+    if (e2) throw e2;
+    const totalAbonado = (abs || []).reduce((s, a) => s + Number(a.monto || 0), 0);
+    const sinAbonos = (abs || []).length === 0;
+    const descuento = sinAbonos ? 0 : Number(fac.descuento_pronto_pago || 0);
+    const saldo = Math.max(0, Number(fac.monto || 0) - descuento - totalAbonado);
+    const estado = saldo <= 0 ? "Pagado" : (totalAbonado > 0 ? "Abono parcial" : "Pendiente");
+    const ultimo = (abs || [])[0] || null;
+    const cambios = {
+      saldo_pendiente: saldo,
+      estado,
+      metodo_pago: ultimo ? ultimo.metodo_pago : null,
+      fecha_pago: estado === "Pagado" && ultimo ? ultimo.fecha : null,
+      descuento_pronto_pago: descuento,
+      pronto_pago_aplicado: descuento > 0,
+    };
+    // Nota de auditoría (queda registro de quién modificó qué, ya que un abono eliminado no deja huella)
+    if (nota) cambios.notas = ((fac.notas ? fac.notas + "\n" : "") + nota).slice(-1500);
+    const { error: e3 } = await sb.from("facturas").update(cambios).eq("id", facturaId);
+    if (e3) throw e3;
+    return {
+      saldoPendiente: saldo, estado, metodoPago: cambios.metodo_pago, fechaPago: cambios.fecha_pago,
+      descuento_pronto_pago: descuento, pronto_pago_aplicado: descuento > 0,
+    };
+  },
   // Eliminar TODOS los abonos de una factura (usado al anular)
   async deleteAbonosByFactura(facturaId) {
     const { error } = await sb.from("abonos").delete().eq("factura_id", facturaId);
@@ -5549,6 +5601,7 @@ function ModuloFacturacion({ usuario, usuarios, setUsuarios, zonas, planes, perf
   const [modalRecibo, setModalRecibo] = useState(null);
   const [abonosModal, setAbonosModal] = useState([]);
   const [nuevoAbono, setNuevoAbono] = useState({ monto: "", metodoPago: "Efectivo", observacion: "", fecha: fechaLocal() });
+  useEffect(() => { setEditAbono(null); setConfirmElimAbono(null); setErrEditAbono(""); }, [modalAbono?.id]);
   useEffect(() => {
     if (!modalAbono) return;
     const l = metodosParaZona(modalAbono.zonaId);
@@ -5559,6 +5612,11 @@ function ModuloFacturacion({ usuario, usuarios, setUsuarios, zonas, planes, perf
   const [registrandoPago, setRegistrandoPago] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(null);
   const [confirmAnular, setConfirmAnular] = useState(null);
+  const [avisoDeuda, setAvisoDeuda] = useState(null); // { clienteNombre, deudas: [facturas anteriores pendientes], total }
+  const [editAbono, setEditAbono] = useState(null);         // { id, monto, fecha, metodoPago, observacion } — abono en edición
+  const [confirmElimAbono, setConfirmElimAbono] = useState(null); // id del abono que se está por eliminar
+  const [errEditAbono, setErrEditAbono] = useState("");
+  const [guardandoAbono, setGuardandoAbono] = useState(false);
 
   // hoyStr disponible en todo el módulo
   const hoyStr = fechaLocal();
@@ -5754,7 +5812,8 @@ function ModuloFacturacion({ usuario, usuarios, setUsuarios, zonas, planes, perf
       if (deudaAnterior.length > 0) {
         const mesesDeuda = deudaAnterior.map(x => `${MESES[(x.mes||1)-1]} ${x.anio}: ${formatCOP(x.saldoPendiente)}`).join("\n");
         const totalDeuda = deudaAnterior.reduce((s, x) => s + x.saldoPendiente, 0);
-        alert(`⚠️ ${f.clienteNombre} tiene ${deudaAnterior.length} mes(es) sin pagar anteriores.\n\nDebe pagar primero:\n${mesesDeuda}\n\nDeuda anterior total: ${formatCOP(totalDeuda)}\n\nCobra los meses anteriores antes de cobrar este.`);
+        // Antes era un alert() sin salida. Ahora se abre un modal con botón para ir directo a la factura que debe.
+        setAvisoDeuda({ clienteNombre: f.clienteNombre, deudas: deudaAnterior, total: totalDeuda, facturaIntentada: f });
         return;
       }
     }
@@ -5763,6 +5822,96 @@ function ModuloFacturacion({ usuario, usuarios, setUsuarios, zonas, planes, perf
     setAbonosModal([]);
     setDescuentoPPAplicado(false);
     try { const abs = await db.getAbonos(f.id); setAbonosModal(abs); } catch {}
+  };
+
+  // Solo superusuario y administradores pueden editar/eliminar abonos (jefe/dueño son solo lectura; secretario no).
+  const puedeEditarAbonos = usuario.rol === "superusuario" || usuario.rol === "admin";
+
+  // Aplica en pantalla el resultado de editar/eliminar un abono: factura, modal, totales y "cobrado hoy".
+  const aplicarCambioAbonos = async (facturaId, cambiosFactura, deltaTotal) => {
+    setFacturas(prev => prev.map(f => f.id === facturaId ? { ...f, ...cambiosFactura } : f));
+    // Históricas = facturas con saldo de meses ≤ actual. Si la factura volvió a tener saldo, entra; si quedó pagada, sale.
+    setFacturasHistoricas(prev => {
+      const base = modalAbono && modalAbono.id === facturaId ? modalAbono : prev.find(f => f.id === facturaId);
+      if (cambiosFactura.saldoPendiente > 0 && base) {
+        const mesFac = base.anio * 12 + base.mes;
+        const mesHoy = new Date().getFullYear() * 12 + (new Date().getMonth() + 1);
+        if (mesFac > mesHoy) return prev.map(f => f.id === facturaId ? { ...f, ...cambiosFactura } : f);
+        return prev.some(f => f.id === facturaId)
+          ? prev.map(f => f.id === facturaId ? { ...f, ...cambiosFactura } : f)
+          : [...prev, { ...base, ...cambiosFactura }];
+      }
+      return prev.filter(f => f.id !== facturaId);
+    });
+    if (agregarAbonoHoyRef.current?.actualizarFactura) agregarAbonoHoyRef.current.actualizarFactura(facturaId, cambiosFactura);
+    if (deltaTotal && agregarAbonoHoyRef.current?.actualizarTotalGlobal) agregarAbonoHoyRef.current.actualizarTotalGlobal(deltaTotal);
+    setModalAbono(prev => prev && prev.id === facturaId ? { ...prev, ...cambiosFactura } : prev);
+    // Refrescar el "cobrado hoy" desde la base
+    try {
+      const hoy = await db.getAbonosByFecha(fechaLocal(), !esAdmin ? usuario?.zonaId : null);
+      if (agregarAbonoHoyRef.current?.refrescarHoy) agregarAbonoHoyRef.current.refrescarHoy(hoy);
+    } catch {}
+  };
+
+  const guardarEdicionAbono = async () => {
+    if (!puedeEditarAbonos || !editAbono || guardandoAbono) return;
+    setErrEditAbono("");
+    const original = abonosModal.find(a => a.id === editAbono.id);
+    if (!original) return;
+    const monto = Number(editAbono.monto);
+    if (!monto || monto <= 0) { setErrEditAbono("Ingresa un monto válido."); return; }
+    if (!editAbono.fecha) { setErrEditAbono("Ingresa la fecha del pago."); return; }
+    // El total abonado no puede superar lo que se debe pagar de la factura
+    const otros = abonosModal.filter(a => a.id !== original.id).reduce((s, a) => s + a.monto, 0);
+    const maximo = Math.max(0, Number(modalAbono.monto) - Number(modalAbono.descuento_pronto_pago || 0) - otros);
+    if (monto > maximo) { setErrEditAbono(`Máximo para este abono: ${formatCOP(maximo)}`); return; }
+    setGuardandoAbono(true);
+    try {
+      const cambios = [];
+      if (monto !== original.monto) cambios.push(`monto ${formatCOP(original.monto)} → ${formatCOP(monto)}`);
+      if (editAbono.fecha !== original.fecha) cambios.push(`fecha ${original.fecha} → ${editAbono.fecha}`);
+      if (editAbono.metodoPago !== original.metodoPago) cambios.push(`método ${original.metodoPago} → ${editAbono.metodoPago}`);
+      if (!cambios.length && (editAbono.observacion || "") === (original.observacion || "")) { setEditAbono(null); return; }
+      await db.editarAbono(original.id, { monto, fecha: editAbono.fecha, metodo_pago: editAbono.metodoPago, observacion: editAbono.observacion || "" });
+      const nota = cambios.length ? `[${fechaLocal()}] Abono editado por ${usuario.nombre || usuario.id}: ${cambios.join("; ")}` : null;
+      const cambiosFactura = await db.recalcularFacturaDesdeAbonos(modalAbono.id, nota);
+      setAbonosModal(prev => prev.map(a => a.id === original.id ? { ...a, monto, fecha: editAbono.fecha, metodoPago: editAbono.metodoPago, observacion: editAbono.observacion || "" } : a));
+      await aplicarCambioAbonos(modalAbono.id, cambiosFactura, monto - original.monto);
+      setEditAbono(null);
+    } catch (e) { setErrEditAbono("Error: " + (e.message || e)); }
+    finally { setGuardandoAbono(false); }
+  };
+
+  const eliminarAbonoConfirmado = async (abono) => {
+    if (!puedeEditarAbonos || guardandoAbono) return;
+    setErrEditAbono("");
+    setGuardandoAbono(true);
+    try {
+      await db.eliminarAbono(abono.id);
+      const nota = `[${fechaLocal()}] Abono eliminado por ${usuario.nombre || usuario.id}: ${formatCOP(abono.monto)} (${abono.fecha}, ${abono.metodoPago})`;
+      const cambiosFactura = await db.recalcularFacturaDesdeAbonos(modalAbono.id, nota);
+      setAbonosModal(prev => prev.filter(a => a.id !== abono.id));
+      await aplicarCambioAbonos(modalAbono.id, cambiosFactura, -abono.monto);
+      setConfirmElimAbono(null);
+    } catch (e) { setErrEditAbono("Error: " + (e.message || e)); }
+    finally { setGuardandoAbono(false); }
+  };
+
+  // Abre el cobro de una factura anterior pendiente, sin pasar por la validación de deuda
+  // (se llama con la más antigua, que por definición no tiene deuda previa).
+  // Si la factura no está cargada en pantalla, se trae por ID desde la base.
+  const irAFacturaDeuda = async (d) => {
+    setAvisoDeuda(null);
+    let fac = d;
+    if (!fac?.id) return;
+    try {
+      const frescas = await db.getFacturasPorIds([d.id]);
+      if (frescas && frescas[0]) fac = frescas[0];
+    } catch {}
+    setModalAbono(fac);
+    setAbonosModal([]);
+    setDescuentoPPAplicado(false);
+    try { const abs = await db.getAbonos(fac.id); setAbonosModal(abs); } catch {}
   };
 
   // ── Botones de acción sobre una factura ──
@@ -5901,6 +6050,41 @@ function ModuloFacturacion({ usuario, usuarios, setUsuarios, zonas, planes, perf
           }} />
       )}
 
+      {/* ── Aviso: el cliente debe meses anteriores ── */}
+      {avisoDeuda && (
+        <div style={{ position: "fixed", inset: 0, background: "#00000066", zIndex: 250, display: "flex", alignItems: "center", justifyContent: "center", padding: 16 }}
+          onClick={e => { if (e.target === e.currentTarget) setAvisoDeuda(null); }}>
+          <div style={{ background: "#fff", borderRadius: 16, padding: 22, width: "100%", maxWidth: 440, maxHeight: "92vh", overflowY: "auto" }}>
+            <div style={{ fontSize: 17, fontWeight: 800, color: GC.ink, marginBottom: 4 }}>⚠️ {avisoDeuda.clienteNombre}</div>
+            <div style={{ fontSize: 13, color: GC.ink3, marginBottom: 14 }}>
+              Tiene {avisoDeuda.deudas.length} mes(es) sin pagar anteriores. Cobra primero:
+            </div>
+            {avisoDeuda.deudas.map((d, i) => (
+              <div key={d.id} style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 10, padding: "10px 12px", marginBottom: 8, borderRadius: 10, border: "1px solid #fecaca", background: "#fef2f2" }}>
+                <div>
+                  <div style={{ fontWeight: 700, fontSize: 14 }}>{MESES[(d.mes || 1) - 1]} {d.anio}</div>
+                  <div style={{ fontSize: 12, color: GC.ink3 }}>{d.concepto || "Internet"} · {formatCOP(d.saldoPendiente)}</div>
+                </div>
+                {i === 0 && (
+                  <button onClick={() => irAFacturaDeuda(d)}
+                    style={{ background: GC.brand, color: "#fff", border: "none", borderRadius: 8, padding: "8px 12px", cursor: "pointer", fontWeight: 700, fontSize: 13, whiteSpace: "nowrap" }}>
+                    {esSoloLecturaRol(usuario) ? "👁️ Ver factura" : "💵 Cobrar esta"}
+                  </button>
+                )}
+              </div>
+            ))}
+            <div style={{ fontSize: 13, color: GC.ink2, margin: "10px 0 14px" }}>
+              Deuda anterior total: <strong>{formatCOP(avisoDeuda.total)}</strong>
+              {avisoDeuda.deudas.length > 1 && <span style={{ color: GC.ink3 }}> · se cobran en orden, de la más antigua a la más reciente.</span>}
+            </div>
+            <button onClick={() => setAvisoDeuda(null)}
+              style={{ width: "100%", background: GC.bg3, color: GC.ink2, border: "none", borderRadius: 10, padding: 10, cursor: "pointer", fontWeight: 600 }}>
+              Cerrar
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* ── Modal registrar abono/cobro ── */}
       {modalAbono && (
         <div style={{ position: "fixed", inset: 0, background: "#00000055", zIndex: 200, display: "flex", alignItems: "center", justifyContent: "center", padding: 16 }}
@@ -5930,11 +6114,63 @@ function ModuloFacturacion({ usuario, usuarios, setUsuarios, zonas, planes, perf
             {abonosModal.length > 0 && (
               <div style={{ marginBottom: 16 }}>
                 <div style={{ fontSize: 11, color: GC.ink3, fontWeight: 700, textTransform: "uppercase", letterSpacing: 0.8, marginBottom: 8 }}>Abonos anteriores</div>
+                {errEditAbono && <div style={{ background: "#fef2f2", color: "#dc2626", border: "1px solid #fecaca", borderRadius: 8, padding: "6px 10px", fontSize: 12, marginBottom: 8 }}>{errEditAbono}</div>}
                 {abonosModal.map((a, i) => (
-                  <div key={i} style={{ display: "flex", justifyContent: "space-between", background: GC.brandLight, border: "1px solid #bbf7d0", borderRadius: 8, padding: "8px 12px", marginBottom: 6, fontSize: 13 }}>
-                    <div><span style={{ fontWeight: 600, color: GC.brand }}>{formatCOP(a.monto)}</span><span style={{ color: GC.ink3, marginLeft: 8 }}>{a.metodoPago}</span></div>
-                    <span style={{ color: GC.ink4, fontSize: 12 }}>{a.fecha}</span>
+                  editAbono && editAbono.id === a.id ? (
+                    <div key={a.id || i} style={{ background: "#fffbeb", border: "1px solid #fcd34d", borderRadius: 8, padding: 10, marginBottom: 6, fontSize: 13 }}>
+                      <div style={{ fontWeight: 700, fontSize: 12, color: "#92400e", marginBottom: 8 }}>✏️ Editando abono</div>
+                      <div style={{ display: "flex", gap: 8, marginBottom: 8 }}>
+                        <input type="number" min="0" value={editAbono.monto} onChange={e => setEditAbono(x => ({ ...x, monto: e.target.value }))} placeholder="Monto"
+                          style={{ flex: 1, minWidth: 0, padding: "8px 10px", borderRadius: 8, border: "1px solid #e2e8f0", fontSize: 13 }} />
+                        <input type="date" value={editAbono.fecha} onChange={e => setEditAbono(x => ({ ...x, fecha: e.target.value }))}
+                          style={{ flex: 1, minWidth: 0, padding: "8px 10px", borderRadius: 8, border: "1px solid #e2e8f0", fontSize: 13 }} />
+                      </div>
+                      <select value={editAbono.metodoPago} onChange={e => setEditAbono(x => ({ ...x, metodoPago: e.target.value }))}
+                        style={{ width: "100%", padding: "8px 10px", borderRadius: 8, border: "1px solid #e2e8f0", fontSize: 13, marginBottom: 8 }}>
+                        {!metodosParaZona(modalAbono.zonaId).some(m => m.id === editAbono.metodoPago) && <option value={editAbono.metodoPago}>{editAbono.metodoPago}</option>}
+                        {metodosParaZona(modalAbono.zonaId).map(m => <option key={m.id} value={m.id}>{m.emoji} {m.label}</option>)}
+                      </select>
+                      <input type="text" value={editAbono.observacion} onChange={e => setEditAbono(x => ({ ...x, observacion: e.target.value }))} placeholder="Observación (opcional)"
+                        style={{ width: "100%", boxSizing: "border-box", padding: "8px 10px", borderRadius: 8, border: "1px solid #e2e8f0", fontSize: 13, marginBottom: 8 }} />
+                      <div style={{ display: "flex", gap: 8 }}>
+                        <button onClick={guardarEdicionAbono} disabled={guardandoAbono}
+                          style={{ flex: 1, background: GC.brand, color: "#fff", border: "none", borderRadius: 8, padding: "8px 10px", cursor: "pointer", fontWeight: 700, fontSize: 13, opacity: guardandoAbono ? 0.6 : 1 }}>
+                          {guardandoAbono ? "Guardando…" : "💾 Guardar cambios"}
+                        </button>
+                        <button onClick={() => { setEditAbono(null); setErrEditAbono(""); }} disabled={guardandoAbono}
+                          style={{ background: GC.bg3, color: GC.ink2, border: "none", borderRadius: 8, padding: "8px 12px", cursor: "pointer", fontSize: 13 }}>Cancelar</button>
+                      </div>
+                    </div>
+                  ) : confirmElimAbono === a.id ? (
+                    <div key={a.id || i} style={{ background: "#fef2f2", border: "1px solid #fecaca", borderRadius: 8, padding: 10, marginBottom: 6, fontSize: 13 }}>
+                      <div style={{ color: "#991b1b", fontWeight: 600, marginBottom: 8 }}>
+                        ¿Eliminar el abono de {formatCOP(a.monto)} ({a.fecha})? La factura volverá a tener saldo pendiente y el total cobrado baja.
+                      </div>
+                      <div style={{ display: "flex", gap: 8 }}>
+                        <button onClick={() => eliminarAbonoConfirmado(a)} disabled={guardandoAbono}
+                          style={{ flex: 1, background: "#dc2626", color: "#fff", border: "none", borderRadius: 8, padding: "8px 10px", cursor: "pointer", fontWeight: 700, fontSize: 13, opacity: guardandoAbono ? 0.6 : 1 }}>
+                          {guardandoAbono ? "Eliminando…" : "🗑️ Sí, eliminar"}
+                        </button>
+                        <button onClick={() => setConfirmElimAbono(null)} disabled={guardandoAbono}
+                          style={{ background: GC.bg3, color: GC.ink2, border: "none", borderRadius: 8, padding: "8px 12px", cursor: "pointer", fontSize: 13 }}>No</button>
+                      </div>
+                    </div>
+                  ) : (
+                  <div key={a.id || i} style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, background: GC.brandLight, border: "1px solid #bbf7d0", borderRadius: 8, padding: "8px 12px", marginBottom: 6, fontSize: 13 }}>
+                    <div style={{ minWidth: 0 }}><span style={{ fontWeight: 600, color: GC.brand }}>{formatCOP(a.monto)}</span><span style={{ color: GC.ink3, marginLeft: 8 }}>{a.metodoPago}</span></div>
+                    <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
+                      <span style={{ color: GC.ink4, fontSize: 12 }}>{a.fecha}</span>
+                      {puedeEditarAbonos && modalAbono.estado !== "Anulada" && (
+                        <>
+                          <button title="Editar abono" onClick={() => { setErrEditAbono(""); setConfirmElimAbono(null); setEditAbono({ id: a.id, monto: String(a.monto), fecha: a.fecha, metodoPago: a.metodoPago, observacion: a.observacion || "" }); }}
+                            style={{ background: "#fff", border: "1px solid #e2e8f0", borderRadius: 6, width: 28, height: 28, cursor: "pointer", fontSize: 13 }}>✏️</button>
+                          <button title="Eliminar abono" onClick={() => { setErrEditAbono(""); setEditAbono(null); setConfirmElimAbono(a.id); }}
+                            style={{ background: "#fff", border: "1px solid #fecaca", borderRadius: 6, width: 28, height: 28, cursor: "pointer", fontSize: 13 }}>🗑️</button>
+                        </>
+                      )}
+                    </div>
                   </div>
+                  )
                 ))}
               </div>
             )}
@@ -6186,7 +6422,12 @@ function SeccionEmitidas({ usuario, facturas, setFacturas, facturasHistoricas = 
         // Un secretario (no admin) SIEMPRE busca solo en su propia zona — nunca puede ver la otra.
         // Un admin busca en la zona que tenga seleccionada en el filtro, o en todas si eligió "Todas".
         const zonaParaBuscar = !esAdmin ? usuario?.zonaId : (filtroZona !== "todas" ? filtroZona : null);
-        const res = await db.buscarFacturasPorNombre(q, zonaParaBuscar);
+        // IDs de los clientes (ya cargados en memoria) cuyo nombre o cédula coincide con lo escrito
+        const qNorm = norm(q).replace(/\s+/g, "");
+        const idsClientes = (usuarios || [])
+          .filter(u => u.rol === "cliente" && (coincideBusqueda(q, u.nombre) || (qNorm.length >= 5 && norm(u.cedula || "").includes(qNorm))))
+          .map(u => u.id);
+        const res = await db.buscarFacturasPorNombre(q, zonaParaBuscar, idsClientes);
         setResultadosBusqueda(res);
       } catch { setResultadosBusqueda([]); }
       finally { setBuscandoDB(false); }
@@ -6219,6 +6460,8 @@ function SeccionEmitidas({ usuario, facturas, setFacturas, facturasHistoricas = 
         actualizarFactura: (facturaId, cambios) => {
           setResultadosBusqueda(prev => prev.map(f => f.id === facturaId ? { ...f, ...cambios } : f));
         },
+        // Reemplaza la lista de abonos de hoy (tras editar o eliminar un abono)
+        refrescarHoy: (lista) => setAbonosHoy(lista),
         // Eliminar factura de todos los estados locales
         eliminarFactura: (facturaId) => {
           setResultadosBusqueda(prev => prev.filter(f => f.id !== facturaId));
