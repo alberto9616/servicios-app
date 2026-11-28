@@ -3656,6 +3656,545 @@ function PortalSecretario({ onMetodosActualizados, usuario, tickets, setTickets,
 // ══════════════════════════════════════════════════════════════
 // BUSCADOR DE CLIENTES — reutilizable en formularios de órdenes
 // ══════════════════════════════════════════════════════════════
+// ── "Generar orden" para administradores y superusuario ──────────────────────
+// Misma lógica y formulario que el de la secretaria (orden manual sin ticket, con cliente existente
+// o instalación nueva), pero la zona se elige aquí porque admin/superusuario no tienen una zona fija.
+function GenerarOrdenAdmin({ usuario, usuarios, setUsuarios, setOrdenes, planes = [], perfilesPago = [], zonas = [], inventarioItems }) {
+  const propias = zonasDeUsuario(usuario);
+  const zonasPermitidas = zonas.filter(z => z.activo !== false && (usuario.rol === "superusuario" || propias.length === 0 || propias.includes(z.id)));
+  const [zonaSel, setZonaSel] = useState("");
+  const zonaId = zonasPermitidas.some(z => z.id === zonaSel) ? zonaSel : (zonasPermitidas[0]?.id || "");
+  const zonaSecretario = zonas.find(z => z.id === zonaId);
+  const [showModalOrdenManual, setShowModalOrdenManual] = useState(false);
+  const [ordenManual, setOrdenManual] = useState({ tipo: "Revisión / diagnóstico", descripcion: "", tecnicosIds: [], fecha: fechaLocal(), hora: "08:00", otro: "", clienteExistente: "", esInstalacionNueva: false, nuevoNombre: "", nuevaCedula: "", nuevoTelefono: "", nuevaDireccion: "", nuevoCorreo: "", nuevoUsuario: "", nuevaClave: "", nuevoServicio: "Internet", nuevoPlan: "", nuevoPlanId: "", nuevoMonto: "", nuevoEstado: "Al día", nuevoClaveWifi: "", nuevoTipo: "final", nuevoPerfilPagoId: "", nuevoFechaPrimeraFactura: "" });
+  const [erroresOrdenManual, setErroresOrdenManual] = useState({});
+
+  // Solo técnicos y clientes de la zona elegida
+  const tecnicos = usuarios.filter(u => u.rol === "tecnico" && u.activo && zonasDeUsuario(u).includes(zonaId));
+  const clientes = usuarios.filter(u => u.rol === "cliente" && u.zonaId === zonaId);
+
+  const crearOrdenManual = async () => {
+    const errs = {};
+    const esNueva = ordenManual.tipo === "Instalación nueva";
+    const esReconexion = ordenManual.tipo === "Reconexión";
+
+    if (esNueva) {
+      if (!ordenManual.nuevoNombre.trim()) errs.nuevoNombre = true;
+      if (!ordenManual.nuevaCedula.trim()) errs.nuevaCedula = true;
+      if (!ordenManual.nuevoTelefono.trim()) errs.nuevoTelefono = true;
+      if (!ordenManual.nuevaDireccion.trim()) errs.nuevaDireccion = true;
+    } else {
+      if (!ordenManual.clienteExistente) errs.clienteExistente = true;
+    }
+    if (!ordenManual.tecnicosIds || ordenManual.tecnicosIds.length === 0) errs.tecnicoId = true;
+    if (Object.keys(errs).length > 0) { setErroresOrdenManual(errs); return; }
+    setErroresOrdenManual({});
+
+    let clienteNombre, clienteDireccion, clienteId, telefonoCliente;
+
+    if (esNueva) {
+      // Si hay cliente existente detectado y se confirmó agregar contrato:
+      // se crea un cliente NUEVO (segundo contrato) con la misma cédula, en vez de
+      // reutilizar el id del contrato anterior — así sí queda registrado como contrato aparte.
+      if (ordenManual._clienteExistenteDetectado && ordenManual._agregarContrato) {
+        const c = ordenManual._clienteExistenteDetectado;
+        const cedula = (ordenManual.nuevaCedula || c.cedula || "").trim();
+        const contratosExistentes = usuarios.filter(x => x.cedula?.trim() === cedula && x.rol === "cliente");
+        const contratoNum = contratosExistentes.length + 1;
+        let usuarioFinal = ordenManual.nuevoUsuario.trim();
+        if (!usuarioFinal) usuarioFinal = `${cedula}_${contratoNum}`;
+        const claveFinal = ordenManual.nuevaClave.trim() || usuarioFinal;
+        const nuevoContrato = {
+          id: "", usuario: usuarioFinal, clave: claveFinal,
+          rol: "cliente", nombre: ordenManual.nuevoNombre.trim() || c.nombre, activo: true,
+          zonaId: zonaId, secretarioId: usuario.id,
+          tipo: ordenManual.nuevoTipo || c.tipo || "final",
+          cedula,
+          telefono: ordenManual.nuevoTelefono.trim() || c.telefono,
+          correo: ordenManual.nuevoCorreo.trim() || c.correo || null,
+          servicio: ordenManual.nuevoServicio || "Internet",
+          plan: ordenManual.nuevoPlan || "",
+          planId: ordenManual.nuevoPlanId || null,
+          monto: ordenManual.nuevoMonto ? Number(ordenManual.nuevoMonto) : null,
+          estado: ordenManual.nuevoEstado || "Al día",
+          direccion: ordenManual.nuevaDireccion.trim() || c.direccion,
+          claveWifi: ordenManual.nuevoClaveWifi.trim() || null,
+          perfilPagoId: ordenManual.nuevoPerfilPagoId || null,
+          fechaPrimeraFactura: ordenManual.nuevoFechaPrimeraFactura ? ordenManual.nuevoFechaPrimeraFactura + "-01" : null,
+          contratoNum,
+          privilegios: [], zonasIds: [],
+        };
+        try {
+          const clienteGuardado = await db.upsertUsuario(nuevoContrato);
+          setUsuarios(p => [...p, clienteGuardado]);
+          clienteNombre = clienteGuardado.nombre;
+          clienteDireccion = clienteGuardado.direccion;
+          clienteId = clienteGuardado.id;
+          telefonoCliente = clienteGuardado.telefono;
+        } catch (err) {
+          alert("Error al crear el contrato adicional: " + err.message);
+          return;
+        }
+      } else {
+        // Crear nuevo cliente
+        const nuevoCliente = {
+          id: "", usuario: ordenManual.nuevoUsuario.trim(), clave: ordenManual.nuevaClave.trim(),
+          rol: "cliente", nombre: ordenManual.nuevoNombre.trim(), activo: true,
+          zonaId: zonaId, secretarioId: usuario.id,
+          tipo: ordenManual.nuevoTipo || "final",
+          cedula: ordenManual.nuevaCedula.trim(),
+          telefono: ordenManual.nuevoTelefono.trim(),
+          correo: ordenManual.nuevoCorreo.trim() || null,
+          servicio: ordenManual.nuevoServicio || "Internet",
+          plan: ordenManual.nuevoPlan || "",
+          planId: ordenManual.nuevoPlanId || null,
+          monto: ordenManual.nuevoMonto ? Number(ordenManual.nuevoMonto) : null,
+          estado: ordenManual.nuevoEstado || "Al día",
+          direccion: ordenManual.nuevaDireccion.trim(),
+          claveWifi: ordenManual.nuevoClaveWifi.trim() || null,
+          perfilPagoId: ordenManual.nuevoPerfilPagoId || null,
+          fechaPrimeraFactura: ordenManual.nuevoFechaPrimeraFactura ? ordenManual.nuevoFechaPrimeraFactura + "-01" : null,
+          privilegios: [], zonasIds: [],
+        };
+        try {
+          const clienteGuardado = await db.upsertUsuario(nuevoCliente);
+          setUsuarios(p => [...p, clienteGuardado]);
+          clienteNombre = clienteGuardado.nombre;
+          clienteDireccion = clienteGuardado.direccion || ordenManual.nuevaDireccion.trim();
+          clienteId = clienteGuardado.id;
+          telefonoCliente = clienteGuardado.telefono;
+        } catch (err) {
+          alert("Error al crear el cliente: " + err.message);
+          return;
+        }
+      }
+    } else if (esReconexion) {
+      // Reconexión: actualizar datos del cliente si se editaron
+      const c = usuarios.find(u => u.id === ordenManual.clienteExistente);
+      clienteId    = c?.id || null;
+      clienteNombre = ordenManual._reconNombre || c?.nombre || "Sin nombre";
+      clienteDireccion = ordenManual._reconDireccion || c?.direccion || "Sin dirección";
+      telefonoCliente = ordenManual._reconTelefono || c?.telefono || null;
+
+      // Guardar cambios si el usuario editó algún dato
+      if (c && (
+        ordenManual._reconNombre !== c.nombre ||
+        ordenManual._reconTelefono !== c.telefono ||
+        ordenManual._reconDireccion !== c.direccion ||
+        ordenManual._reconIp !== c.ip ||
+        ordenManual._reconClaveWifi !== c.claveWifi
+      )) {
+        try {
+          const actualizado = {
+            ...c,
+            nombre:    ordenManual._reconNombre    || c.nombre,
+            telefono:  ordenManual._reconTelefono  || c.telefono,
+            direccion: ordenManual._reconDireccion || c.direccion,
+            ip:        ordenManual._reconIp        || c.ip,
+            claveWifi: ordenManual._reconClaveWifi || c.claveWifi,
+          };
+          await db.upsertUsuario(actualizado);
+          setUsuarios(p => p.map(u => u.id === c.id ? { ...u, ...actualizado } : u));
+        } catch (err) { console.error("Error actualizando cliente:", err); }
+      }
+    } else {
+      const c = usuarios.find(u => u.id === ordenManual.clienteExistente);
+      clienteId = c?.id || null;
+      clienteNombre = ordenManual._reconNombre || c?.nombre || "Sin nombre";
+      clienteDireccion = ordenManual._reconDireccion || c?.direccion || "Sin dirección";
+      telefonoCliente = ordenManual._reconTelefono || c?.telefono || null;
+
+      // Guardar cambios si el usuario editó el teléfono o la dirección desde este formulario
+      if (c && (
+        (ordenManual._reconTelefono && ordenManual._reconTelefono !== c.telefono) ||
+        (ordenManual._reconDireccion && ordenManual._reconDireccion !== c.direccion)
+      )) {
+        try {
+          const actualizado = {
+            ...c,
+            telefono:  ordenManual._reconTelefono  || c.telefono,
+            direccion: ordenManual._reconDireccion || c.direccion,
+          };
+          await db.upsertUsuario(actualizado);
+          setUsuarios(p => p.map(u => u.id === c.id ? { ...u, ...actualizado } : u));
+        } catch (err) { console.error("Error actualizando cliente:", err); }
+      }
+    }
+
+    const esTraslado = ordenManual.tipo === "Traslado / cambio de domicilio";
+    const orden = {
+      id: genId(), ticketId: null, clienteId,
+      clienteNombre, secretarioId: usuario.id,
+      tecnicosIds: ordenManual.tecnicosIds,
+      tecnicoId: ordenManual.tecnicosIds[0] || null,
+      tipo: ordenManual.tipo === "Otro" ? (ordenManual.otro || "Otro") : ordenManual.tipo,
+      descripcion: ordenManual.descripcion,
+      direccion: clienteDireccion,
+      telefonoCliente,
+      ...(esTraslado && ordenManual.nuevaDireccionTraslado ? { direccionAnterior: clienteDireccion, direccionNueva: ordenManual.nuevaDireccionTraslado } : {}),
+      fecha: ordenManual.fecha, hora: ordenManual.hora,
+      estado: "Pendiente", prioridad: "normal",
+      fechaCreacion: Date.now(), notas: [], zonaId: zonaId,
+      esManual: true,
+    };
+    try {
+      const guardada = await db.crearOrden(orden);
+      setOrdenes(p => [...p, guardada]);
+      descontarMaterialInstalacion(guardada, inventarioItems, usuario.id, usuario.nombre);
+      setShowModalOrdenManual(false);
+      setOrdenManual({ tipo: "Revisión / diagnóstico", descripcion: "", tecnicosIds: [], fecha: fechaLocal(), hora: "08:00", otro: "", clienteExistente: "", esInstalacionNueva: false, nuevoNombre: "", nuevaCedula: "", nuevoTelefono: "", nuevaDireccion: "", nuevoCorreo: "", nuevoUsuario: "", nuevaClave: "", nuevoServicio: "Internet", nuevoPlan: "", nuevoPlanId: "", nuevoMonto: "", nuevoEstado: "Al día", nuevoClaveWifi: "", nuevoTipo: "final", nuevoPerfilPagoId: "", nuevoFechaPrimeraFactura: "", _busqExistente: "", _clienteExistenteDetectado: null, _numContratos: 0, _agregarContrato: false, _reconNombre: "", _reconTelefono: "", _reconDireccion: "", _reconIp: "", _reconClaveWifi: "", _reconServicio: "" });
+    } catch (err) { console.error("Error creando orden manual:", err); }
+  };
+
+  return (
+    <>
+      <Btn onClick={() => setShowModalOrdenManual(true)} style={{ fontSize: 13 }} disabled={!zonaId}>➕ Generar orden</Btn>
+      {/* Modal orden manual */}
+      {showModalOrdenManual && (
+        <div style={{ position: "fixed", inset: 0, background: "#00000055", zIndex: 100, display: "flex", alignItems: "center", justifyContent: "center", padding: 16 }} onClick={e => { if (e.target === e.currentTarget) { setShowModalOrdenManual(false); setErroresOrdenManual({}); } }}>
+          <div style={{ background: "#ffffff", border: "1px solid " + GC.border, borderRadius: 16, padding: 24, width: "100%", maxWidth: 500, maxHeight: "92vh", overflowY: "auto", position: "relative" }}>
+            <button onClick={() => { setShowModalOrdenManual(false); setErroresOrdenManual({}); }} style={{ position: "absolute", top: 14, right: 14, background: GC.bg3, border: "none", borderRadius: 8, width: 32, height: 32, cursor: "pointer", fontSize: 18, color: GC.ink3, display: "flex", alignItems: "center", justifyContent: "center", lineHeight: 1 }}>×</button>
+            <h3 style={{ color: GC.ink, margin: "0 0 4px", fontSize: 16 }}>➕ Nueva orden manual</h3>
+            <p style={{ color: GC.ink3, fontSize: 12, margin: "0 0 16px" }}>Asigna una orden sin necesidad de que exista un ticket</p>
+
+            {zonasPermitidas.length > 1 && (
+              <Field label="Zona de la orden">
+                <Sel value={zonaId} onChange={e => { setZonaSel(e.target.value); setOrdenManual(o => ({ ...o, tecnicosIds: [], clienteExistente: "" })); }}>
+                  {zonasPermitidas.map(z => <option key={z.id} value={z.id}>{z.nombre}</option>)}
+                </Sel>
+              </Field>
+            )}
+
+            <Field label="Tipo de orden">
+              <Sel value={ordenManual.tipo} onChange={e => setOrdenManual({ ...ordenManual, tipo: e.target.value })}>
+                {TIPOS_ORDEN.map(t => <option key={t}>{t}</option>)}
+              </Sel>
+            </Field>
+            {ordenManual.tipo === "Otro" && (
+              <Field label="Especificar">
+                <Inp value={ordenManual.otro} onChange={e => setOrdenManual({ ...ordenManual, otro: e.target.value })} placeholder="Describe el trabajo a realizar..." />
+              </Field>
+            )}
+
+            {/* INSTALACIÓN NUEVA: datos completos del nuevo cliente */}
+            {ordenManual.tipo === "Instalación nueva" ? (
+              <div style={{ background: "#0ea5e911", border: "1px solid #0ea5e933", borderRadius: 12, padding: 14, marginBottom: 14 }}>
+                <div style={{ fontSize: 12, color: GC.info, fontWeight: 700, marginBottom: 14, textTransform: "uppercase", letterSpacing: 0.8 }}>👤 Datos del nuevo cliente</div>
+
+                {/* Búsqueda para detectar cliente existente */}
+                <Field label="¿El cliente ya existe en el sistema? (buscar por nombre o cédula)">
+                  <Inp
+                    placeholder="Buscar cliente existente (opcional)..."
+                    value={ordenManual._busqExistente || ""}
+                    onChange={e => setOrdenManual({ ...ordenManual, _busqExistente: e.target.value, _clienteExistenteDetectado: null })}
+                  />
+                  {ordenManual._busqExistente && ordenManual._busqExistente.length >= 2 && !ordenManual._clienteExistenteDetectado && (() => {
+                    const qraw = ordenManual._busqExistente;
+                    const q = norm(qraw);
+                    const res = usuarios.filter(u => u.rol === "cliente" && u.activo && (
+                      coincideBusqueda(qraw, u.nombre) || norm(u.cedula).includes(q)
+                    )).slice(0, 5);
+                    if (!res.length) return <div style={{ fontSize: 12, color: GC.ink3, marginTop: 4 }}>No encontrado — será cliente nuevo</div>;
+                    return (
+                      <div style={{ border: "1px solid " + GC.border, borderRadius: 8, marginTop: 4, overflow: "hidden" }}>
+                        {res.map(c => {
+                          // Contar contratos existentes
+                          const numContratos = usuarios.filter(u => u.cedula === c.cedula && u.rol === "cliente").length;
+                          return (
+                            <button key={c.id} onClick={() => {
+                              setOrdenManual(prev => ({
+                                ...prev,
+                                _busqExistente: c.nombre,
+                                _clienteExistenteDetectado: c,
+                                _numContratos: numContratos,
+                                // Pre-llenar datos del cliente existente
+                                nuevaCedula: c.cedula || prev.nuevaCedula,
+                                nuevoNombre: c.nombre,
+                                nuevoTelefono: c.telefono || prev.nuevoTelefono,
+                                nuevaDireccion: c.direccion || prev.nuevaDireccion,
+                                nuevoCorreo: c.correo || prev.nuevoCorreo,
+                                nuevoTipo: c.tipo || "final",
+                              }));
+                            }}
+                              style={{ width: "100%", display: "block", padding: "10px 14px", border: "none", borderBottom: "1px solid #f1f5f9", background: "#fff", cursor: "pointer", textAlign: "left", fontSize: 13 }}>
+                              <strong>{c.nombre}</strong>
+                              <span style={{ color: GC.ink3, marginLeft: 8 }}>· {c.cedula}</span>
+                              <span style={{ color: "#f59e0b", marginLeft: 8, fontSize: 11, fontWeight: 700 }}>· {numContratos} contrato(s)</span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    );
+                  })()}
+                </Field>
+
+                {/* Aviso de cliente existente */}
+                {ordenManual._clienteExistenteDetectado && !ordenManual._agregarContrato && (
+                  <div style={{ background: "#fef3c7", border: "2px solid #f59e0b", borderRadius: 10, padding: "12px 16px", marginBottom: 14 }}>
+                    <div style={{ fontWeight: 700, color: "#d97706", fontSize: 14, marginBottom: 4 }}>
+                      ⚠️ Este cliente ya existe con {ordenManual._numContratos} contrato(s)
+                    </div>
+                    <div style={{ fontSize: 13, color: "#92400e", marginBottom: 10 }}>
+                      <strong>{ordenManual._clienteExistenteDetectado.nombre}</strong> — Cédula: {ordenManual._clienteExistenteDetectado.cedula}<br/>
+                      ¿Deseas agregar un contrato adicional a este cliente?
+                    </div>
+                    <div style={{ display: "flex", gap: 8 }}>
+                      <button onClick={() => setOrdenManual(prev => ({ ...prev, _agregarContrato: true }))}
+                        style={{ background: "#f59e0b", color: "#fff", border: "none", borderRadius: 8, padding: "7px 14px", cursor: "pointer", fontWeight: 700, fontSize: 13, fontFamily: "inherit" }}>
+                        ✅ Sí, agregar contrato #{(ordenManual._numContratos || 0) + 1}
+                      </button>
+                      <button onClick={() => setOrdenManual(prev => ({ ...prev, _clienteExistenteDetectado: null, _busqExistente: "", _agregarContrato: false }))}
+                        style={{ background: GC.bg3, border: "none", borderRadius: 8, padding: "7px 14px", cursor: "pointer", fontSize: 13, fontFamily: "inherit" }}>
+                        Cancelar
+                      </button>
+                    </div>
+                  </div>
+                )}
+                {ordenManual._clienteExistenteDetectado && ordenManual._agregarContrato && (
+                  <div style={{ background: "#dcfce7", border: "2px solid #22c55e", borderRadius: 10, padding: "12px 16px", marginBottom: 14 }}>
+                    <div style={{ fontWeight: 700, color: "#15803d", fontSize: 14, marginBottom: 4 }}>
+                      ✅ Confirmado: se creará el Contrato #{(ordenManual._numContratos || 0) + 1}
+                    </div>
+                    <div style={{ fontSize: 13, color: "#166534", marginBottom: 10 }}>
+                      Para <strong>{ordenManual._clienteExistenteDetectado.nombre}</strong> — Cédula: {ordenManual._clienteExistenteDetectado.cedula}<br/>
+                      Completa los datos de abajo (dirección, plan, técnico, etc.) y dale a <strong>"Generar orden"</strong> arriba para guardarlo.
+                    </div>
+                    <button onClick={() => setOrdenManual(prev => ({ ...prev, _clienteExistenteDetectado: null, _busqExistente: "", _agregarContrato: false }))}
+                      style={{ background: "#fff", color: "#166534", border: "1px solid #22c55e", borderRadius: 8, padding: "6px 12px", cursor: "pointer", fontSize: 12, fontFamily: "inherit" }}>
+                      ✕ Cancelar y buscar otro cliente
+                    </button>
+                  </div>
+                )}
+
+                {/* Tipo de cliente */}
+                <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "0 12px" }}>
+                  <Field label="Tipo de cliente">
+                    <Sel value={ordenManual.nuevoTipo || "final"} onChange={e => setOrdenManual({ ...ordenManual, nuevoTipo: e.target.value })}>
+                      <option value="final">Cliente final</option>
+                      <option value="empresa">Cliente empresa</option>
+                    </Sel>
+                  </Field>
+                  <Field label="N° de cédula / NIT *">
+                    <Inp value={ordenManual.nuevaCedula} onChange={e => setOrdenManual({ ...ordenManual, nuevaCedula: e.target.value })} placeholder="Ej: 1234567890" style={{ borderColor: erroresOrdenManual.nuevaCedula ? "#ef4444" : undefined }} />
+                    {erroresOrdenManual.nuevaCedula && <div style={{ color: GC.danger, fontSize: 11, marginTop: 3 }}>Campo obligatorio</div>}
+                  </Field>
+                  <Field label="Nombre completo *">
+                    <Inp value={ordenManual.nuevoNombre} onChange={e => setOrdenManual({ ...ordenManual, nuevoNombre: e.target.value })} placeholder="Nombres y apellidos" style={{ borderColor: erroresOrdenManual.nuevoNombre ? "#ef4444" : undefined }} />
+                    {erroresOrdenManual.nuevoNombre && <div style={{ color: GC.danger, fontSize: 11, marginTop: 3 }}>Campo obligatorio</div>}
+                  </Field>
+                  <Field label="N° de teléfono *">
+                    <Inp value={ordenManual.nuevoTelefono} onChange={e => setOrdenManual({ ...ordenManual, nuevoTelefono: e.target.value })} placeholder="Ej: 3001234567" style={{ borderColor: erroresOrdenManual.nuevoTelefono ? "#ef4444" : undefined }} />
+                    {erroresOrdenManual.nuevoTelefono && <div style={{ color: GC.danger, fontSize: 11, marginTop: 3 }}>Campo obligatorio</div>}
+                  </Field>
+                  <Field label="Usuario (login)">
+                    <Inp value={ordenManual.nuevoUsuario} onChange={e => setOrdenManual({ ...ordenManual, nuevoUsuario: e.target.value })} placeholder="Ej: juan123 (opcional)" />
+                  </Field>
+                  <Field label="Clave">
+                    <Inp type="text" value={ordenManual.nuevaClave} onChange={e => setOrdenManual({ ...ordenManual, nuevaClave: e.target.value })} placeholder="Clave de acceso (opcional)" />
+                  </Field>
+                  <Field label="Correo electrónico">
+                    <Inp type="email" value={ordenManual.nuevoCorreo} onChange={e => setOrdenManual({ ...ordenManual, nuevoCorreo: e.target.value })} placeholder="Ej: cliente@correo.com (opcional)" />
+                  </Field>
+                </div>
+
+                <Field label="Dirección de instalación / domicilio *">
+                  <Inp value={ordenManual.nuevaDireccion} onChange={e => setOrdenManual({ ...ordenManual, nuevaDireccion: e.target.value })} placeholder="Calle / Carrera, barrio, municipio" style={{ borderColor: erroresOrdenManual.nuevaDireccion ? "#ef4444" : undefined }} />
+                  {erroresOrdenManual.nuevaDireccion && <div style={{ color: GC.danger, fontSize: 11, marginTop: 3 }}>Campo obligatorio</div>}
+                </Field>
+
+                {/* Servicio */}
+                <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "0 12px" }}>
+                  <Field label="Servicio">
+                    <Sel value={ordenManual.nuevoServicio || "Internet"} onChange={e => setOrdenManual({ ...ordenManual, nuevoServicio: e.target.value })}>
+                      <option>Internet</option><option>TV</option><option>Internet + TV</option>
+                    </Sel>
+                  </Field>
+                  <Field label="Plan">
+                    <Sel value={planes.find(p => p.nombre === ordenManual.nuevoPlan)?.id || ""} onChange={e => { const plan = planes.find(pl => pl.id === e.target.value); setOrdenManual(prev => ({ ...prev, nuevoPlan: plan?.nombre || "", nuevoPlanId: plan?.id || "", nuevoMonto: plan?.precio || "" })); }}>
+                      <option value="">— Seleccionar plan —</option>
+                      {planes.filter(p => p.activo && (!p.zonaId || p.zonaId === zonaId)).map(p => <option key={p.id} value={p.id}>{p.nombre} · {formatCOP(p.precio)}</option>)}
+                    </Sel>
+                    {ordenManual.nuevoPlan && <div style={{ fontSize: 11, color: GC.brand, marginTop: 4 }}>✓ {ordenManual.nuevoPlan}</div>}
+                  </Field>
+                  <Field label="Perfil de pago">
+                    <Sel value={ordenManual.nuevoPerfilPagoId || ""} onChange={e => setOrdenManual({ ...ordenManual, nuevoPerfilPagoId: e.target.value || "" })}>
+                      <option value="">— Sin perfil —</option>
+                      {perfilesPago.filter(p => p.activo).map(p => <option key={p.id} value={p.id}>{p.nombre} (días {p.diaInicio}-{p.diaFin})</option>)}
+                    </Sel>
+                  </Field>
+                  <Field label="Estado de cuenta">
+                    <Sel value={ordenManual.nuevoEstado || "Al día"} onChange={e => setOrdenManual({ ...ordenManual, nuevoEstado: e.target.value })}>
+                      <option value="Al día">✅ Al día</option>
+                      <option value="Pendiente">⚠️ Pendiente</option>
+                      <option value="Cortesía">💜 Cortesía</option>
+                    </Sel>
+                  </Field>
+                  <Field label="Clave WiFi">
+                    <Inp value={ordenManual.nuevoClaveWifi} onChange={e => setOrdenManual({ ...ordenManual, nuevoClaveWifi: e.target.value })} placeholder="Clave del router" />
+                  </Field>
+                  <Field label="Primera factura desde">
+                    <Inp type="month" value={ordenManual.nuevoFechaPrimeraFactura || ""} onChange={e => setOrdenManual({ ...ordenManual, nuevoFechaPrimeraFactura: e.target.value })} />
+                  </Field>
+                </div>
+                <div style={{ fontSize: 11, color: GC.ink3, marginTop: 6 }}>* Campos obligatorios · El cliente quedará registrado en el sistema al crear la orden</div>
+              </div>
+
+            ) : ordenManual.tipo === "Reconexión" ? (
+              /* RECONEXIÓN: buscar cliente existente y mostrar sus datos */
+              <div style={{ background: "#f0fdf411", border: "1px solid #16a34a33", borderRadius: 12, padding: 14, marginBottom: 14 }}>
+                <div style={{ fontSize: 12, color: "#16a34a", fontWeight: 700, marginBottom: 14, textTransform: "uppercase", letterSpacing: 0.8 }}>⚡ Datos de reconexión</div>
+                <Field label="Buscar cliente *">
+                  <ClienteBuscador
+                    clientes={clientes}
+                    value={ordenManual.clienteExistente}
+                    onChange={id => {
+                      const c = usuarios.find(u => u.id === id);
+                      setOrdenManual(prev => ({
+                        ...prev,
+                        clienteExistente: id,
+                        // Pre-cargar datos del cliente para revisión/edición
+                        _reconNombre: c?.nombre || "",
+                        _reconTelefono: c?.telefono || "",
+                        _reconDireccion: c?.direccion || "",
+                        _reconServicio: c?.servicio || "",
+                        _reconPlan: c?.plan || "",
+                        _reconEstado: c?.estado || "",
+                        _reconClaveWifi: c?.claveWifi || "",
+                        _reconIp: c?.ip || "",
+                      }));
+                    }}
+                    error={erroresOrdenManual.clienteExistente}
+                  />
+                  {erroresOrdenManual.clienteExistente && <div style={{ color: GC.danger, fontSize: 11, marginTop: 3 }}>Debes seleccionar un cliente</div>}
+                </Field>
+
+                {/* Mostrar y permitir editar datos del cliente seleccionado */}
+                {ordenManual.clienteExistente && (
+                  <div style={{ marginTop: 12, background: "#fff", border: "1px solid #bbf7d0", borderRadius: 10, padding: 14 }}>
+                    <div style={{ fontSize: 12, color: "#16a34a", fontWeight: 700, marginBottom: 10 }}>
+                      Datos actuales del cliente — verifica y edita si es necesario
+                    </div>
+                    <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "0 12px" }}>
+                      <Field label="Nombre">
+                        <Inp value={ordenManual._reconNombre || ""} onChange={e => setOrdenManual(p => ({ ...p, _reconNombre: e.target.value }))} />
+                      </Field>
+                      <Field label="Teléfono">
+                        <Inp value={ordenManual._reconTelefono || ""} onChange={e => setOrdenManual(p => ({ ...p, _reconTelefono: e.target.value }))} />
+                      </Field>
+                      <Field label="Dirección">
+                        <Inp value={ordenManual._reconDireccion || ""} onChange={e => setOrdenManual(p => ({ ...p, _reconDireccion: e.target.value }))} />
+                      </Field>
+                      <Field label="IP">
+                        <Inp value={ordenManual._reconIp || ""} onChange={e => setOrdenManual(p => ({ ...p, _reconIp: e.target.value }))} placeholder="10.x.x.x" />
+                      </Field>
+                      <Field label="Servicio">
+                        <Inp value={ordenManual._reconServicio || ""} onChange={e => setOrdenManual(p => ({ ...p, _reconServicio: e.target.value }))} />
+                      </Field>
+                      <Field label="Clave WiFi">
+                        <Inp value={ordenManual._reconClaveWifi || ""} onChange={e => setOrdenManual(p => ({ ...p, _reconClaveWifi: e.target.value }))} />
+                      </Field>
+                    </div>
+                    <div style={{ fontSize: 11, color: "#16a34a", marginTop: 6 }}>
+                      Si editas algún dato aquí, se actualizará en el sistema al crear la orden
+                    </div>
+                  </div>
+                )}
+              </div>
+
+            ) : (
+              /* OTROS TIPOS: seleccionar cliente existente, con opción de editar sus datos */
+              <div>
+                <Field label="Cliente existente">
+                  <ClienteBuscador
+                    clientes={clientes}
+                    value={ordenManual.clienteExistente}
+                    onChange={id => {
+                      const c = usuarios.find(u => u.id === id);
+                      setOrdenManual(prev => ({
+                        ...prev,
+                        clienteExistente: id,
+                        _reconNombre: c?.nombre || "",
+                        _reconTelefono: c?.telefono || "",
+                        _reconDireccion: c?.direccion || "",
+                      }));
+                    }}
+                    error={erroresOrdenManual.clienteExistente}
+                  />
+                  {erroresOrdenManual.clienteExistente && <div style={{ color: GC.danger, fontSize: 11, marginTop: 3 }}>Debes seleccionar un cliente</div>}
+                </Field>
+                {ordenManual.clienteExistente && (
+                  <div style={{ marginTop: 12, background: "#fff", border: "1px solid #bbf7d0", borderRadius: 10, padding: 14 }}>
+                    <div style={{ fontSize: 12, color: "#16a34a", fontWeight: 700, marginBottom: 10 }}>
+                      Datos actuales del cliente — verifica y edita si es necesario
+                    </div>
+                    <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "0 12px" }}>
+                      <Field label="Teléfono">
+                        <Inp value={ordenManual._reconTelefono || ""} onChange={e => setOrdenManual(p => ({ ...p, _reconTelefono: e.target.value }))} />
+                      </Field>
+                      <Field label="Dirección">
+                        <Inp value={ordenManual._reconDireccion || ""} onChange={e => setOrdenManual(p => ({ ...p, _reconDireccion: e.target.value }))} />
+                      </Field>
+                    </div>
+                    <div style={{ fontSize: 11, color: "#16a34a", marginTop: 6 }}>
+                      Si editas algún dato aquí, se actualizará en el sistema al crear la orden
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+
+            {/* Campo nueva dirección para traslados */}
+            {ordenManual.tipo === "Traslado / cambio de domicilio" && (
+              <div style={{ background: "#f59e0b11", border: "1px solid #f59e0b33", borderRadius: 12, padding: 14, marginBottom: 14 }}>
+                <div style={{ fontSize: 12, color: GC.warning, fontWeight: 700, marginBottom: 10, textTransform: "uppercase", letterSpacing: 0.8 }}>🏠 Traslado de domicilio</div>
+                {ordenManual.clienteExistente && (() => {
+                  const c = usuarios.find(u => u.id === ordenManual.clienteExistente);
+                  return c?.direccion ? <div style={{ fontSize: 12, color: GC.ink2, marginBottom: 10 }}>📍 Dirección actual: <span style={{ color: GC.ink }}>{c.direccion}</span></div> : null;
+                })()}
+                <Field label="Nueva dirección de destino *">
+                  <Inp value={ordenManual.nuevaDireccionTraslado || ""} onChange={e => setOrdenManual({ ...ordenManual, nuevaDireccionTraslado: e.target.value })} placeholder="Calle / Carrera, barrio, municipio del nuevo domicilio" />
+                </Field>
+              </div>
+            )}
+
+            <Field label="Descripción / instrucciones">
+              <textarea value={ordenManual.descripcion} onChange={e => setOrdenManual({ ...ordenManual, descripcion: e.target.value })} placeholder="Detalles para el técnico..." style={{ background: GC.bg2, border: "1px solid " + GC.border2, borderRadius: 8, color: GC.ink, padding: "9px 12px", fontSize: 14, width: "100%", boxSizing: "border-box", outline: "none", minHeight: 60, resize: "vertical" }} />
+            </Field>
+            <Field label={`Técnicos asignados · Zona: ${zonaSecretario?.nombre || ""}`}>
+              <div style={{ border: "1px solid " + (erroresOrdenManual.tecnicoId ? "#ef4444" : GC.border2), borderRadius: 8, padding: "8px 10px", background: GC.bg, maxHeight: 130, overflowY: "auto" }}>
+                {tecnicos.length === 0
+                  ? <div style={{ fontSize: 12, color: GC.ink4 }}>Sin técnicos en esta zona</div>
+                  : tecnicos.map(t => {
+                    const sel = ordenManual.tecnicosIds.includes(t.id);
+                    return (
+                      <label key={t.id} style={{ display: "flex", alignItems: "center", gap: 8, padding: "5px 4px", cursor: "pointer", borderRadius: 6, background: sel ? GC.brandLight : "transparent" }}>
+                        <input type="checkbox" checked={sel} onChange={() => {
+                          const ids = sel ? ordenManual.tecnicosIds.filter(id => id !== t.id) : [...ordenManual.tecnicosIds, t.id];
+                          setOrdenManual({ ...ordenManual, tecnicosIds: ids });
+                        }} style={{ width: 15, height: 15, accentColor: GC.brand }} />
+                        <span style={{ fontSize: 13, color: sel ? GC.brandText : GC.ink }}>🔧 {t.nombre}</span>
+                      </label>
+                    );
+                  })
+                }
+              </div>
+              {erroresOrdenManual.tecnicoId && <div style={{ color: GC.danger, fontSize: 11, marginTop: 3 }}>Debes asignar al menos un técnico</div>}
+            </Field>
+            <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "0 12px" }}>
+              <Field label="Fecha"><Inp type="date" value={ordenManual.fecha} onChange={e => setOrdenManual({ ...ordenManual, fecha: e.target.value })} /></Field>
+              <Field label="Hora"><Inp type="time" value={ordenManual.hora} onChange={e => setOrdenManual({ ...ordenManual, hora: e.target.value })} /></Field>
+            </div>
+            <div style={{ display: "flex", gap: 8, marginTop: 8 }}>
+              <Btn onClick={crearOrdenManual} variant="success" style={{ flex: 1 }}>✅ Crear orden</Btn>
+              <Btn variant="ghost" onClick={() => { setShowModalOrdenManual(false); setErroresOrdenManual({}); }}>Cancelar</Btn>
+            </div>
+          </div>
+        </div>
+      )}
+    </>
+  );
+}
+
 function ClienteBuscador({ clientes, value, onChange, error, placeholder = "🔍 Buscar por nombre o cédula..." }) {
   const [busq, setBusq] = useState("");
   const [abierto, setAbierto] = useState(false);
@@ -11695,7 +12234,14 @@ function PortalAdmin({ onMetodosActualizados, usuarios, setUsuarios, avisos, set
 
       {/* ── TAB ÓRDENES (admin ve todas) ── */}
       {tab === "ordenes" && (
-        <TabOrdenes ordenes={ordenes} setOrdenes={setOrdenes} usuarios={usuarios} setUsuarios={setUsuarios} zonas={zonas} sesion={sesion} inventarioItems={inventarioItems} />
+        <div>
+          {(sesion.rol === "admin" || sesion.rol === "superusuario") && (
+            <div style={{ display: "flex", justifyContent: "flex-end", marginBottom: 14 }}>
+              <GenerarOrdenAdmin usuario={sesion} usuarios={usuarios} setUsuarios={setUsuarios} setOrdenes={setOrdenes} planes={planes} perfilesPago={perfilesPago} zonas={zonas} inventarioItems={inventarioItems} />
+            </div>
+          )}
+          <TabOrdenes ordenes={ordenes} setOrdenes={setOrdenes} usuarios={usuarios} setUsuarios={setUsuarios} zonas={zonas} sesion={sesion} inventarioItems={inventarioItems} />
+        </div>
       )}
 
       {/* ── TAB SUPERUSUARIO (solo visible para superusuario) ── */}
