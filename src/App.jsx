@@ -4184,6 +4184,11 @@ function TabOrdenes({ ordenes, setOrdenes, usuarios, setUsuarios, zonas, sesion,
                       los tipos antiguos y el tipo actual de la orden para no perderlos al editar. */}
                   {[...new Set([...TIPOS_ORDEN.filter(t => t !== "Otro"), "Retiro de equipo", "Corte programado", editOrden.tipo, "Otro"].filter(Boolean))].map(t => <option key={t} value={t}>{t}</option>)}
                 </Sel>
+                {editOrden.tipo !== ordenes.find(o => o.id === editOrden.id)?.tipo && (
+                  <div style={{ marginTop: 6, fontSize: 12, color: "#92400e", background: "#fffbeb", border: "1px solid #fcd34d", borderRadius: 6, padding: "5px 8px" }}>
+                    ⚠️ El cambio de tipo aún no está guardado. Pulsa <strong>✅ Guardar cambios</strong> (abajo).
+                  </div>
+                )}
               </Field>
 
               <Field label="Descripción / instrucciones">
@@ -4234,7 +4239,7 @@ function TabOrdenes({ ordenes, setOrdenes, usuarios, setUsuarios, zonas, sesion,
                 {editOrden.tecnicosIds.length === 0 && <div style={{ color: GC.danger, fontSize: 11, marginTop: 3 }}>Selecciona al menos un técnico</div>}
               </Field>
 
-              <div style={{ display: "flex", gap: 8, marginTop: 4 }}>
+              <div style={{ display: "flex", gap: 8, marginTop: 4, position: "sticky", bottom: -20, margin: "4px -20px -20px", padding: "12px 20px", background: "#fff", borderTop: "1px solid " + GC.border2, zIndex: 2 }}>
                 <Btn onClick={guardarEdicionOrden} disabled={editOrden.tecnicosIds.length === 0} style={{ flex: 1 }}>✅ Guardar cambios</Btn>
                 <Btn variant="ghost" onClick={() => setEditOrden(null)}>Cancelar</Btn>
               </div>
