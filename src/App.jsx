@@ -341,6 +341,14 @@ const db = {
   },
   async actualizarEstadoOrden(id, estado) { const { error } = await sb.from("ordenes").update({ estado }).eq("id", id); if (error) throw error; },
   async actualizarOrden(id, data) { const { error } = await sb.from("ordenes").update(data).eq("id", id); if (error) throw error; },
+  // Igual que actualizarOrden, pero devuelve la fila guardada y falla si no se actualizó ninguna fila
+  // (así un guardado que no se aplica ya no pasa "en silencio").
+  async actualizarOrdenVerificado(id, data) {
+    const { data: filas, error } = await sb.from("ordenes").update(data).eq("id", id).select("id, tipo, descripcion, fecha, hora, direccion");
+    if (error) throw error;
+    if (!filas || filas.length === 0) throw new Error("No se guardó ningún cambio: la orden no se encontró en la base de datos.");
+    return filas[0];
+  },
   async agregarNotaOrden(id, notas) { const { error } = await sb.from("ordenes").update({ notas }).eq("id", id); if (error) throw error; },
 
   // ══════════ INVENTARIO ══════════
@@ -3761,7 +3769,7 @@ function TabOrdenes({ ordenes, setOrdenes, usuarios, setUsuarios, zonas, sesion,
     try {
       const esTraslado = editOrden.tipo === "Traslado / cambio de domicilio";
       const ordenPrevia = ordenes.find(o => o.id === editOrden.id);
-      await db.actualizarOrden(editOrden.id, {
+      const guardada = await db.actualizarOrdenVerificado(editOrden.id, {
         tipo: editOrden.tipo,
         descripcion: editOrden.descripcion,
         fecha: editOrden.fecha,
@@ -3774,7 +3782,7 @@ function TabOrdenes({ ordenes, setOrdenes, usuarios, setUsuarios, zonas, sesion,
         direccion_anterior: esTraslado ? (editOrden.direccionAnterior || null) : undefined,
       });
       setOrdenes(prev => prev.map(o => o.id === editOrden.id
-        ? { ...o, tipo: editOrden.tipo, descripcion: editOrden.descripcion, fecha: editOrden.fecha, hora: editOrden.hora, tecnicoId: editOrden.tecnicosIds[0], tecnicosIds: editOrden.tecnicosIds, direccion: editOrden.direccion, telefonoCliente: editOrden.telefonoCliente || null, direccionNueva: esTraslado ? editOrden.direccionNueva : o.direccionNueva, direccionAnterior: esTraslado ? editOrden.direccionAnterior : o.direccionAnterior }
+        ? { ...o, tipo: guardada.tipo ?? editOrden.tipo, descripcion: editOrden.descripcion, fecha: editOrden.fecha, hora: editOrden.hora, tecnicoId: editOrden.tecnicosIds[0], tecnicosIds: editOrden.tecnicosIds, direccion: editOrden.direccion, telefonoCliente: editOrden.telefonoCliente || null, direccionNueva: esTraslado ? editOrden.direccionNueva : o.direccionNueva, direccionAnterior: esTraslado ? editOrden.direccionAnterior : o.direccionAnterior }
         : o
       ));
       // Sincronizar dirección con el cliente: cualquier edición de la dirección de una orden
@@ -4172,7 +4180,9 @@ function TabOrdenes({ ordenes, setOrdenes, usuarios, setUsuarios, zonas, sesion,
 
               <Field label="Tipo de orden">
                 <Sel value={editOrden.tipo} onChange={e => setEditOrden({ ...editOrden, tipo: e.target.value })}>
-                  {["Revisión / diagnóstico","Instalación nueva","Traslado / cambio de domicilio","Retiro de equipo","Corte programado","Otro"].map(t => <option key={t} value={t}>{t}</option>)}
+                  {/* Misma lista configurable (TIPOS_ORDEN) que usan los formularios de creación; se conservan
+                      los tipos antiguos y el tipo actual de la orden para no perderlos al editar. */}
+                  {[...new Set([...TIPOS_ORDEN.filter(t => t !== "Otro"), "Retiro de equipo", "Corte programado", editOrden.tipo, "Otro"].filter(Boolean))].map(t => <option key={t} value={t}>{t}</option>)}
                 </Sel>
               </Field>
 
