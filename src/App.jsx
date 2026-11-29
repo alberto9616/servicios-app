@@ -258,7 +258,7 @@ const db = {
       : [];
     const row = {
       id: u.id && u.id.trim() !== "" ? u.id : undefined,
-      usuario: u.usuario, clave: u.clave, rol: u.rol, nombre: u.nombre,
+      usuario: u.usuario || null, clave: (u.rol === "cliente" ? undefined : (u.clave || undefined)), rol: u.rol, nombre: u.nombre,
       activo: u.activo ?? true,
       zona_id: u.zonaId || null, secretario_id: u.secretarioId || null,
       tipo: u.tipo || null, cedula: u.cedula || null, telefono: u.telefono || null,
@@ -2292,13 +2292,6 @@ function ClienteAcciones({ c, accionLoading, setAccionLoading, setUsuarios, setE
               } },
               { label: "Ver orden servicio", icon: "📄", onClick: () => { setModalOrdenServicio(c); setMenuAbierto(false); } },
               ...(zonaCliente?.equipoCuotasActivo ? [{ label: "Vender equipo a cuotas", icon: "💻", color: "#7c3aed", onClick: () => { setMenuAbierto(false); setModalPlanEquipo(true); } }] : []),
-              { label: "Cambiar clave acceso", icon: "🔑", onClick: async () => {
-                setMenuAbierto(false);
-                const nuevaClave = prompt(`Nueva clave para ${c.nombre}:`);
-                if (!nuevaClave || nuevaClave.length < 4) { alert("Minimo 4 caracteres."); return; }
-                try { await db.upsertUsuario({ ...c, clave: nuevaClave.trim() }); alert(`Clave actualizada.`); }
-                catch (err) { alert("Error: " + err.message); }
-              }},
             ].map(item => (
               <button key={item.label} onClick={item.onClick}
                 style={{ display: "flex", alignItems: "center", gap: 8, width: "100%", padding: "10px 14px", background: "none", border: "none", cursor: "pointer", fontSize: 13, color: item.color || GC.ink, textAlign: "left", fontFamily: "inherit" }}
@@ -2535,7 +2528,7 @@ function PortalSecretario({ onMetodosActualizados, usuario, tickets, setTickets,
   const zonaSecretario = zonas.find(z => z.id === usuario.zonaId);
 
   const emptyCliente = {
-    id: "", usuario: "", clave: "", rol: "cliente", nombre: "", tipo: "final",
+    id: "", rol: "cliente", nombre: "", tipo: "final",
     cedula: "", servicio: "Internet", plan: "", monto: "", fechaPago: "",
     estado: "Al día", activo: true, zonaId: usuario.zonaId, secretarioId: usuario.id,
     direccion: "", claveWifi: "", telefono: ""
@@ -2557,23 +2550,12 @@ function PortalSecretario({ onMetodosActualizados, usuario, tickets, setTickets,
       }
     }
 
-    // Auto-generar usuario si está vacío: cédula + número de contrato
-    let usuarioFinal = u.usuario?.trim();
-    if (!usuarioFinal) {
-      const cedula = u.cedula?.trim() || "";
-      const contratosExistentes = usuarios.filter(x => x.id !== u.id && x.cedula?.trim() === cedula && x.rol === "cliente");
-      usuarioFinal = contratosExistentes.length > 0 ? `${cedula}_${contratosExistentes.length + 1}` : cedula;
-    }
-
-    // Auto-generar clave si está vacía: igual al usuario
-    const claveFinal = u.clave?.trim() || (u.id ? undefined : usuarioFinal); // al editar, vacío = no cambiar la clave
-
     // Número de contrato automático para el mismo cliente
     const cedula = u.cedula?.trim() || "";
     const contratosAnteriores = usuarios.filter(x => x.id !== u.id && x.cedula?.trim() === cedula && x.rol === "cliente");
     const contratoNum = u.id ? (u.contratoNum || 1) : (contratosAnteriores.length + 1);
 
-    const clienteConZona = { ...u, usuario: usuarioFinal, clave: claveFinal, contratoNum, zonaId: usuario.zonaId, secretarioId: usuario.id, rol: "cliente" };
+    const clienteConZona = { ...u, contratoNum, zonaId: usuario.zonaId, secretarioId: usuario.id, rol: "cliente" };
     try {
       const guardado = await db.upsertUsuario(clienteConZona);
       setUsuarios(p => p.find(x => x.id === guardado.id) ? p.map(x => x.id === guardado.id ? guardado : x) : [...p, guardado]);
@@ -2724,11 +2706,8 @@ function PortalSecretario({ onMetodosActualizados, usuario, tickets, setTickets,
         const cedula = (ordenManual.nuevaCedula || c.cedula || "").trim();
         const contratosExistentes = usuarios.filter(x => x.cedula?.trim() === cedula && x.rol === "cliente");
         const contratoNum = contratosExistentes.length + 1;
-        let usuarioFinal = ordenManual.nuevoUsuario.trim();
-        if (!usuarioFinal) usuarioFinal = `${cedula}_${contratoNum}`;
-        const claveFinal = ordenManual.nuevaClave.trim() || usuarioFinal;
         const nuevoContrato = {
-          id: "", usuario: usuarioFinal, clave: claveFinal,
+          id: "",
           rol: "cliente", nombre: ordenManual.nuevoNombre.trim() || c.nombre, activo: true,
           zonaId: usuario.zonaId, secretarioId: usuario.id,
           tipo: ordenManual.nuevoTipo || c.tipo || "final",
@@ -2761,7 +2740,7 @@ function PortalSecretario({ onMetodosActualizados, usuario, tickets, setTickets,
       } else {
         // Crear nuevo cliente
         const nuevoCliente = {
-          id: "", usuario: ordenManual.nuevoUsuario.trim(), clave: ordenManual.nuevaClave.trim(),
+          id: "",
           rol: "cliente", nombre: ordenManual.nuevoNombre.trim(), activo: true,
           zonaId: usuario.zonaId, secretarioId: usuario.id,
           tipo: ordenManual.nuevoTipo || "final",
@@ -3027,8 +3006,6 @@ function PortalSecretario({ onMetodosActualizados, usuario, tickets, setTickets,
                     <option value="empresa">Cliente empresa</option>
                   </Sel>
                 </Field>
-                <Field label="Usuario (login)"><Inp value={editCliente.usuario} onChange={e => setEditCliente({ ...editCliente, usuario: e.target.value })} placeholder="Ej: 12345678" /></Field>
-                <Field label={editCliente.id ? "Clave de acceso (vacía = no cambiarla)" : "Clave de acceso"}><Inp value={editCliente.clave || ""} onChange={e => setEditCliente({ ...editCliente, clave: e.target.value })} placeholder={editCliente.id ? "Sin cambios" : "Clave de acceso"} /></Field>
                 <Field label="Cédula / NIT"><Inp value={editCliente.cedula || ""} onChange={e => setEditCliente({ ...editCliente, cedula: e.target.value })} /></Field>
                 <Field label="Teléfono principal"><Inp value={editCliente.telefono || ""} onChange={e => setEditCliente({ ...editCliente, telefono: e.target.value })} placeholder="Ej: 3001234567" /></Field>
                 <Field label="Teléfono 2 (opcional)"><Inp value={editCliente.telefono2 || ""} onChange={e => setEditCliente({ ...editCliente, telefono2: e.target.value })} placeholder="Segundo número de contacto" /></Field>
@@ -3097,7 +3074,7 @@ function PortalSecretario({ onMetodosActualizados, usuario, tickets, setTickets,
                     {c.tipo === "empresa" && <Badge text="🏢 Empresa" color="#8b5cf6" />}
                     {c.contratoNum > 1 && <Badge text={`Contrato #${c.contratoNum}`} color="#f59e0b" />}
                   </div>
-                  <div style={{ fontSize: 12, color: GC.ink3 }}>@{c.usuario} · CC/NIT: {c.cedula}</div>
+                  <div style={{ fontSize: 12, color: GC.ink3 }}>CC/NIT: {c.cedula}</div>
                   {c.telefono && <div style={{ fontSize: 11, color: GC.info }}>📞 <a href={`tel:${c.telefono}`} style={{ color: GC.info, textDecoration: "none" }}>{c.telefono}</a></div>}
                   {c.telefono2 && <div style={{ fontSize: 11, color: GC.info }}>📞 <a href={`tel:${c.telefono2}`} style={{ color: GC.info, textDecoration: "none" }}>{c.telefono2}</a></div>}
                   {c.direccion && <div style={{ fontSize: 11, color: GC.ink3 }}>📍 {c.direccion}</div>}
@@ -3408,12 +3385,6 @@ function PortalSecretario({ onMetodosActualizados, usuario, tickets, setTickets,
                     <Inp value={ordenManual.nuevoTelefono} onChange={e => setOrdenManual({ ...ordenManual, nuevoTelefono: e.target.value })} placeholder="Ej: 3001234567" style={{ borderColor: erroresOrdenManual.nuevoTelefono ? "#ef4444" : undefined }} />
                     {erroresOrdenManual.nuevoTelefono && <div style={{ color: GC.danger, fontSize: 11, marginTop: 3 }}>Campo obligatorio</div>}
                   </Field>
-                  <Field label="Usuario (login)">
-                    <Inp value={ordenManual.nuevoUsuario} onChange={e => setOrdenManual({ ...ordenManual, nuevoUsuario: e.target.value })} placeholder="Ej: juan123 (opcional)" />
-                  </Field>
-                  <Field label="Clave">
-                    <Inp type="text" value={ordenManual.nuevaClave} onChange={e => setOrdenManual({ ...ordenManual, nuevaClave: e.target.value })} placeholder="Clave de acceso (opcional)" />
-                  </Field>
                   <Field label="Correo electrónico">
                     <Inp type="email" value={ordenManual.nuevoCorreo} onChange={e => setOrdenManual({ ...ordenManual, nuevoCorreo: e.target.value })} placeholder="Ej: cliente@correo.com (opcional)" />
                   </Field>
@@ -3679,11 +3650,8 @@ function GenerarOrdenAdmin({ usuario, usuarios, setUsuarios, setOrdenes, planes 
         const cedula = (ordenManual.nuevaCedula || c.cedula || "").trim();
         const contratosExistentes = usuarios.filter(x => x.cedula?.trim() === cedula && x.rol === "cliente");
         const contratoNum = contratosExistentes.length + 1;
-        let usuarioFinal = ordenManual.nuevoUsuario.trim();
-        if (!usuarioFinal) usuarioFinal = `${cedula}_${contratoNum}`;
-        const claveFinal = ordenManual.nuevaClave.trim() || usuarioFinal;
         const nuevoContrato = {
-          id: "", usuario: usuarioFinal, clave: claveFinal,
+          id: "",
           rol: "cliente", nombre: ordenManual.nuevoNombre.trim() || c.nombre, activo: true,
           zonaId: zonaId, secretarioId: usuario.id,
           tipo: ordenManual.nuevoTipo || c.tipo || "final",
@@ -3716,7 +3684,7 @@ function GenerarOrdenAdmin({ usuario, usuarios, setUsuarios, setOrdenes, planes 
       } else {
         // Crear nuevo cliente
         const nuevoCliente = {
-          id: "", usuario: ordenManual.nuevoUsuario.trim(), clave: ordenManual.nuevaClave.trim(),
+          id: "",
           rol: "cliente", nombre: ordenManual.nuevoNombre.trim(), activo: true,
           zonaId: zonaId, secretarioId: usuario.id,
           tipo: ordenManual.nuevoTipo || "final",
@@ -3963,12 +3931,6 @@ function GenerarOrdenAdmin({ usuario, usuarios, setUsuarios, setOrdenes, planes 
                   <Field label="N° de teléfono *">
                     <Inp value={ordenManual.nuevoTelefono} onChange={e => setOrdenManual({ ...ordenManual, nuevoTelefono: e.target.value })} placeholder="Ej: 3001234567" style={{ borderColor: erroresOrdenManual.nuevoTelefono ? "#ef4444" : undefined }} />
                     {erroresOrdenManual.nuevoTelefono && <div style={{ color: GC.danger, fontSize: 11, marginTop: 3 }}>Campo obligatorio</div>}
-                  </Field>
-                  <Field label="Usuario (login)">
-                    <Inp value={ordenManual.nuevoUsuario} onChange={e => setOrdenManual({ ...ordenManual, nuevoUsuario: e.target.value })} placeholder="Ej: juan123 (opcional)" />
-                  </Field>
-                  <Field label="Clave">
-                    <Inp type="text" value={ordenManual.nuevaClave} onChange={e => setOrdenManual({ ...ordenManual, nuevaClave: e.target.value })} placeholder="Clave de acceso (opcional)" />
                   </Field>
                   <Field label="Correo electrónico">
                     <Inp type="email" value={ordenManual.nuevoCorreo} onChange={e => setOrdenManual({ ...ordenManual, nuevoCorreo: e.target.value })} placeholder="Ej: cliente@correo.com (opcional)" />
@@ -11376,7 +11338,6 @@ function exportarClientes(usuarios, facturas, zonas, planes, perfilesPago) {
       "Nombre":              c.nombre || "",
       "Tipo":                c.tipo === "empresa" ? "Empresa" : "Cliente final",
       "Cédula / NIT":        c.cedula || "",
-      "Usuario":             c.usuario || "",
       "Teléfono":            c.telefono || "",
       "Teléfono 2":          c.telefono2 || "",
       "Correo":              c.correo || "",
@@ -12563,7 +12524,7 @@ function PortalAdmin({ onMetodosActualizados, usuarios, setUsuarios, avisos, set
                     ...(esSuperusuario ? [{ val: "dueno", emoji: "👔", label: "Dueño", desc: "Solo ve Usuarios, Órdenes y Facturación (solo lectura)" }] : []),
                     { val: "secretario", emoji: "🗂️", label: "Secretario/a", desc: "Gestión de clientes y tickets" },
                     { val: "tecnico", emoji: "🔧", label: "Técnico", desc: "Visualiza y ejecuta órdenes" },
-                    { val: "cliente", emoji: "👤", label: "Cliente", desc: "Acceso al portal del cliente" },
+                    { val: "cliente", emoji: "👤", label: "Cliente", desc: "Cliente del servicio (no tiene usuario ni clave)" },
                   ].map(r => (
                     <button key={r.val} onClick={() => setEditU({ ...editU, rol: r.val, privilegios: [] })}
                       style={{ background: editU.rol === r.val ? ROL_BG_MAP[r.val] : GC.bg, border: "2px solid " + (editU.rol === r.val ? ROL_COLOR[r.val] : GC.border), borderRadius: 10, padding: "10px 12px", cursor: "pointer", textAlign: "left", fontFamily: "inherit" }}>
@@ -12581,9 +12542,9 @@ function PortalAdmin({ onMetodosActualizados, usuarios, setUsuarios, avisos, set
                 <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "0 16px" }}>
                   <Field label="Nombre completo"><Inp value={editU.nombre} onChange={e => setEditU({ ...editU, nombre: e.target.value })} /></Field>
                   <Field label="Teléfono"><Inp value={editU.telefono || ""} onChange={e => setEditU({ ...editU, telefono: e.target.value })} placeholder="Ej: 3001234567" /></Field>
-                  <Field label="Usuario (login)"><Inp value={editU.usuario} onChange={e => setEditU({ ...editU, usuario: e.target.value })} /></Field>
+                  {editU.rol !== "cliente" && <Field label="Usuario (login)"><Inp value={editU.usuario || ""} onChange={e => setEditU({ ...editU, usuario: e.target.value })} /></Field>}
                   <Field label="Teléfono 2 (opcional)"><Inp value={editU.telefono2 || ""} onChange={e => setEditU({ ...editU, telefono2: e.target.value })} placeholder="Segundo número" /></Field>
-                  <Field label={editU.id ? "Clave (déjala vacía para no cambiarla)" : "Clave"}><Inp type="text" value={editU.clave || ""} onChange={e => setEditU({ ...editU, clave: e.target.value })} placeholder={editU.id ? "Sin cambios" : "Clave de acceso"} /></Field>
+                  {editU.rol !== "cliente" && <Field label={editU.id ? "Clave (déjala vacía para no cambiarla)" : "Clave"}><Inp type="text" value={editU.clave || ""} onChange={e => setEditU({ ...editU, clave: e.target.value })} placeholder={editU.id ? "Sin cambios" : "Clave de acceso"} /></Field>}
                   {(editU.rol === "admin" || editU.rol === "tecnico" || editU.rol === "dueno") && (
                     <Field label="Zonas asignadas (puede seleccionar varias)">
                       <div style={{ display: "flex", flexDirection: "column", gap: 6, marginTop: 4 }}>
@@ -12787,7 +12748,7 @@ function PortalAdmin({ onMetodosActualizados, usuarios, setUsuarios, avisos, set
                   <div style={{ flex: 1, minWidth: 160 }}>
                     <div style={{ fontWeight: 700, color: GC.ink, fontSize: 14 }}>{u.nombre}</div>
                     <div style={{ fontSize: 12, color: GC.ink3 }}>
-                      @{u.usuario}
+                      {u.rol !== "cliente" && u.usuario ? "@" + u.usuario : ""}
                       {(u.rol === "admin" || u.rol === "tecnico" || u.rol === "dueno") && (u.zonasIds || []).length > 0 && (u.zonasIds || []).map(id => { const z = zonas.find(x => x.id === id); return z ? <span key={id} style={{ color: z.color, marginLeft: 6 }}>📍 {z.nombre}</span> : null; })}
                       {u.rol !== "admin" && u.rol !== "dueno" && !(u.rol === "tecnico" && (u.zonasIds || []).length > 0) && u.zonaId && <span style={{ color: zonas.find(z => z.id === u.zonaId)?.color || "#64748b", marginLeft: 6 }}>📍 {getNombreZona(u.zonaId)}</span>}
                       {u.telefono && <span style={{ color: GC.info, marginLeft: 6 }}>📞 {u.telefono}</span>}
@@ -12831,7 +12792,7 @@ function PortalAdmin({ onMetodosActualizados, usuarios, setUsuarios, avisos, set
                         <div style={{ flex: 1, minWidth: 160 }}>
                           <div style={{ fontWeight: 700, color: GC.ink, fontSize: 14 }}>{u.nombre}</div>
                           <div style={{ fontSize: 12, color: GC.ink3 }}>
-                            @{u.usuario}
+                            {u.rol !== "cliente" && u.usuario ? "@" + u.usuario : ""}
                             {(u.rol === "admin" || u.rol === "tecnico" || u.rol === "dueno") && (u.zonasIds || []).length > 0 && (u.zonasIds || []).map(id => { const z = zonas.find(x => x.id === id); return z ? <span key={id} style={{ color: z.color, marginLeft: 6 }}>📍 {z.nombre}</span> : null; })}
                             {u.rol !== "admin" && u.rol !== "cliente" && u.rol !== "dueno" && !(u.rol === "tecnico" && (u.zonasIds || []).length > 0) && u.zonaId && <span style={{ color: zonas.find(z => z.id === u.zonaId)?.color || "#64748b", marginLeft: 6 }}>📍 {getNombreZona(u.zonaId)}</span>}
                             {u.telefono && <span style={{ color: GC.info, marginLeft: 6 }}>📞 {u.telefono}</span>}
