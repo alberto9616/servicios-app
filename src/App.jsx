@@ -88,8 +88,10 @@ const mapPlanEquipo = r => r ? ({
 }) : null;
 const mapPlan = r => r ? ({ id: r.id, nombre: r.nombre, precio: r.precio, descripcion: r.descripcion, activo: r.activo, zonaId: r.zona_id || null }) : null;
 const mapPerfilPago = r => r ? ({ id: r.id, nombre: r.nombre, diaInicio: r.dia_inicio, diaFin: r.dia_fin, diaCorte: r.dia_corte || 20, descripcion: r.descripcion || "", activo: r.activo }) : null;
+// Columnas de "usuarios" que la app puede leer. NUNCA incluye clave ni clave_hash.
+const USUARIO_COLS = "id,usuario,rol,nombre,activo,zona_id,secretario_id,tipo,cedula,telefono,servicio,plan,plan_id,monto,fecha_pago,estado,direccion,clave_wifi,nombre_empresa,privilegios,perfil_pago_id,created_at,fecha_primera_factura,wispro_client_id,wispro_uuid,correo,ip,contrato_num,telefono2,encargado_inventario";
 const mapUsuario = r => r ? ({
-  id: r.id, usuario: r.usuario, clave: r.clave, rol: r.rol, nombre: r.nombre, activo: r.activo,
+  id: r.id, usuario: r.usuario, rol: r.rol, nombre: r.nombre, activo: r.activo,
   zonaId: r.zona_id, secretarioId: r.secretario_id, tipo: r.tipo, cedula: r.cedula,
   telefono: r.telefono, servicio: r.servicio, plan: r.plan, planId: r.plan_id,
   monto: r.monto ? Number(r.monto) : null, fechaPago: r.fecha_pago, estado: r.estado,
@@ -241,7 +243,7 @@ const db = {
     let all = [];
     let from = 0;
     while (true) {
-      const { data, error } = await sb.from("usuarios").select("*").order("nombre").order("id").range(from, from + PAGE - 1);
+      const { data, error } = await sb.from("usuarios").select(USUARIO_COLS).order("nombre").order("id").range(from, from + PAGE - 1);
       if (error) throw error;
       all = all.concat(data);
       if (data.length < PAGE) break;
@@ -275,14 +277,14 @@ const db = {
     };
     // Remove undefined id so Supabase generates it automatically
     if (row.id === undefined) delete row.id;
-    const { data, error } = await sb.from("usuarios").upsert(row).select().single();
+    const { data, error } = await sb.from("usuarios").upsert(row).select(USUARIO_COLS).single();
     if (error) throw error;
     return mapUsuario(data);
   },
   async deleteUsuario(id) { const { error } = await sb.from("usuarios").delete().eq("id", id); if (error) throw error; },
   async toggleUsuario(id, activo) { const { error } = await sb.from("usuarios").update({ activo }).eq("id", id); if (error) throw error; },
-  async updateClaveWifi(id, claveWifi) { const { data, error } = await sb.from("usuarios").update({ clave_wifi: claveWifi }).eq("id", id).select().single(); if (error) throw error; return mapUsuario(data); },
-  async updateDireccionCliente(id, direccion) { const { data, error } = await sb.from("usuarios").update({ direccion }).eq("id", id).select().single(); if (error) throw error; return mapUsuario(data); },
+  async updateClaveWifi(id, claveWifi) { const { data, error } = await sb.from("usuarios").update({ clave_wifi: claveWifi }).eq("id", id).select(USUARIO_COLS).single(); if (error) throw error; return mapUsuario(data); },
+  async updateDireccionCliente(id, direccion) { const { data, error } = await sb.from("usuarios").update({ direccion }).eq("id", id).select(USUARIO_COLS).single(); if (error) throw error; return mapUsuario(data); },
 
   // AVISOS
   async getAvisos() { const { data, error } = await sb.from("avisos").select("*").order("created_at", { ascending: false }); if (error) throw error; return data.map(mapAviso); },
@@ -1170,31 +1172,7 @@ const initialPlanes = [
 // ══════════════════════════════════════════════════════════════
 // DATOS INICIALES
 // ══════════════════════════════════════════════════════════════
-const initialUsuarios = [
-  { id: "u001", usuario: "admin", clave: "admin123", rol: "admin", nombre: "Administrador", activo: true },
-  { id: "u002", usuario: "secretaria1", clave: "sec123", rol: "secretario", nombre: "Laura Pérez", activo: true, zonaId: "z001" },
-  { id: "u003", usuario: "tecnico1", clave: "tec123", rol: "tecnico", nombre: "Jorge Ramírez", activo: true, zonaId: "z001" },
-  { id: "u004", usuario: "tecnico2", clave: "tec456", rol: "tecnico", nombre: "Andrés Suárez", activo: true, zonaId: "z002" },
-  {
-    id: "u005", usuario: "12345678", clave: "1234", rol: "cliente", nombre: "Carlos Martínez",
-    cedula: "12345678", servicio: "Internet + TV", plan: "Premium 100MB", monto: 85000,
-    fechaPago: "2026-04-05", estado: "Al día", tipo: "final", zonaId: "z001",
-    direccion: "Calle 5 #3-12 Vijes", claveWifi: "carlos2024", secretarioId: "u002"
-  },
-  {
-    id: "u006", usuario: "87654321", clave: "5678", rol: "cliente", nombre: "Ana López",
-    cedula: "87654321", servicio: "Internet", plan: "Básico 30MB", monto: 45000,
-    fechaPago: "2026-03-30", estado: "Pendiente", tipo: "final", zonaId: "z001",
-    direccion: "Carrera 8 #12-45 Vijes", claveWifi: "ana2024wifi", secretarioId: "u002"
-  },
-  {
-    id: "u007", usuario: "empresa1", clave: "emp123", rol: "cliente", nombre: "Comercial El Éxito Ltda",
-    cedula: "900123456", servicio: "Internet + TV", plan: "Empresarial 200MB", monto: 250000,
-    fechaPago: "2026-04-01", estado: "Al día", tipo: "empresa", zonaId: "z002",
-    direccion: "Av. Industrial #45-67 Yumbo", claveWifi: "exitoltda2024", secretarioId: "u002",
-    nombreEmpresa: "GC HOGAR.NET Yumbo"
-  },
-];
+// (Se eliminaron los usuarios de demostración con claves débiles.)
 
 const initialAvisos = [
   { id: 1, tipo: "Mantenimiento", titulo: "Mantenimiento programado", mensaje: "Servicio de Internet suspendido el 27 de marzo 2:00–4:00 AM.", fecha: "2026-03-25", afecta: "Internet", activo: true },
@@ -2318,7 +2296,7 @@ function ClienteAcciones({ c, accionLoading, setAccionLoading, setUsuarios, setE
                 setMenuAbierto(false);
                 const nuevaClave = prompt(`Nueva clave para ${c.nombre}:`);
                 if (!nuevaClave || nuevaClave.length < 4) { alert("Minimo 4 caracteres."); return; }
-                try { await db.upsertUsuario({ ...c, clave: nuevaClave.trim() }); setUsuarios(p => p.map(u => u.id === c.id ? { ...u, clave: nuevaClave.trim() } : u)); alert(`Clave actualizada.`); }
+                try { await db.upsertUsuario({ ...c, clave: nuevaClave.trim() }); alert(`Clave actualizada.`); }
                 catch (err) { alert("Error: " + err.message); }
               }},
             ].map(item => (
@@ -2588,7 +2566,7 @@ function PortalSecretario({ onMetodosActualizados, usuario, tickets, setTickets,
     }
 
     // Auto-generar clave si está vacía: igual al usuario
-    const claveFinal = u.clave?.trim() || usuarioFinal;
+    const claveFinal = u.clave?.trim() || (u.id ? undefined : usuarioFinal); // al editar, vacío = no cambiar la clave
 
     // Número de contrato automático para el mismo cliente
     const cedula = u.cedula?.trim() || "";
@@ -3050,7 +3028,7 @@ function PortalSecretario({ onMetodosActualizados, usuario, tickets, setTickets,
                   </Sel>
                 </Field>
                 <Field label="Usuario (login)"><Inp value={editCliente.usuario} onChange={e => setEditCliente({ ...editCliente, usuario: e.target.value })} placeholder="Ej: 12345678" /></Field>
-                <Field label="Clave de acceso"><Inp value={editCliente.clave} onChange={e => setEditCliente({ ...editCliente, clave: e.target.value })} placeholder="Clave de acceso" /></Field>
+                <Field label={editCliente.id ? "Clave de acceso (vacía = no cambiarla)" : "Clave de acceso"}><Inp value={editCliente.clave || ""} onChange={e => setEditCliente({ ...editCliente, clave: e.target.value })} placeholder={editCliente.id ? "Sin cambios" : "Clave de acceso"} /></Field>
                 <Field label="Cédula / NIT"><Inp value={editCliente.cedula || ""} onChange={e => setEditCliente({ ...editCliente, cedula: e.target.value })} /></Field>
                 <Field label="Teléfono principal"><Inp value={editCliente.telefono || ""} onChange={e => setEditCliente({ ...editCliente, telefono: e.target.value })} placeholder="Ej: 3001234567" /></Field>
                 <Field label="Teléfono 2 (opcional)"><Inp value={editCliente.telefono2 || ""} onChange={e => setEditCliente({ ...editCliente, telefono2: e.target.value })} placeholder="Segundo número de contacto" /></Field>
@@ -10309,8 +10287,8 @@ function TabSuperusuario({ usuarios, setUsuarios, sesion, zonas = [], setZonas }
   };
 
   const guardarAdmin = async () => {
-    if (!editU.nombre.trim() || !editU.usuario.trim() || !editU.clave.trim()) {
-      setMsg({ ok: false, texto: "Nombre, usuario y clave son obligatorios." }); return;
+    if (!editU.nombre.trim() || !editU.usuario.trim() || (!editU.id && !(editU.clave || "").trim())) {
+      setMsg({ ok: false, texto: "Nombre y usuario son obligatorios (y la clave al crear un usuario nuevo)." }); return;
     }
     try {
       const guardado = await db.upsertUsuario(editU);
@@ -10355,7 +10333,7 @@ function TabSuperusuario({ usuarios, setUsuarios, sesion, zonas = [], setZonas }
             <h3 style={{ margin: "0 0 16px", color: GC.ink, fontSize: 16 }}>{editU.id ? "✏️ Editar administrador" : "➕ Nuevo administrador"}</h3>
             <Field label="Nombre completo"><Inp value={editU.nombre} onChange={e => setEditU({ ...editU, nombre: e.target.value })} /></Field>
             <Field label="Usuario (login)"><Inp value={editU.usuario} onChange={e => setEditU({ ...editU, usuario: e.target.value })} /></Field>
-            <Field label="Clave"><Inp type="text" value={editU.clave} onChange={e => setEditU({ ...editU, clave: e.target.value })} /></Field>
+            <Field label={editU.id ? "Clave (déjala vacía para no cambiarla)" : "Clave"}><Inp type="text" value={editU.clave || ""} onChange={e => setEditU({ ...editU, clave: e.target.value })} placeholder={editU.id ? "Sin cambios" : "Clave de acceso"} /></Field>
             <Field label="Teléfono (opcional)"><Inp value={editU.telefono || ""} onChange={e => setEditU({ ...editU, telefono: e.target.value })} /></Field>
             <Field label="Teléfono 2 (opcional)"><Inp value={editU.telefono2 || ""} onChange={e => setEditU({ ...editU, telefono2: e.target.value })} placeholder="Segundo número de contacto" /></Field>
             {editU.rol !== "superusuario" && zonas.length > 0 && (
@@ -12342,13 +12320,20 @@ function PortalAdmin({ onMetodosActualizados, usuarios, setUsuarios, avisos, set
               setMiCuentaMsg(null);
               const admin = usuarios.find(u => u.id === sesion.id);
               if (!admin) return;
-              if (miCuenta.clave !== admin.clave) { setMiCuentaMsg({ ok: false, texto: "❌ La clave actual es incorrecta." }); return; }
               if (miCuenta.claveNueva.length < 4) { setMiCuentaMsg({ ok: false, texto: "❌ La nueva clave debe tener mínimo 4 caracteres." }); return; }
               if (miCuenta.claveNueva !== miCuenta.claveConfirm) { setMiCuentaMsg({ ok: false, texto: "❌ Las claves nuevas no coinciden." }); return; }
               if (!miCuenta.usuario.trim()) { setMiCuentaMsg({ ok: false, texto: "❌ El usuario no puede estar vacío." }); return; }
               try {
-                const actualizado = { ...admin, usuario: miCuenta.usuario.trim(), clave: miCuenta.claveNueva };
-                await db.upsertUsuario(actualizado);
+                let token = ""; try { token = localStorage.getItem("gc_token") || ""; } catch {}
+                const { data: r, error: errRpc } = await sbRaw.rpc("gc_cambiar_clave", {
+                  p_token: token, p_clave_actual: miCuenta.clave, p_clave_nueva: miCuenta.claveNueva, p_usuario_nuevo: miCuenta.usuario.trim(),
+                });
+                if (errRpc) throw errRpc;
+                if (!r?.ok) {
+                  const motivos = { clave_actual: "❌ La clave actual es incorrecta.", clave_corta: "❌ La nueva clave debe tener mínimo 4 caracteres.", usuario_en_uso: "❌ Ese usuario ya está en uso.", sesion: "❌ Tu sesión expiró. Cierra sesión y vuelve a entrar." };
+                  setMiCuentaMsg({ ok: false, texto: motivos[r?.error] || "❌ No se pudo actualizar." }); return;
+                }
+                const actualizado = { ...admin, ...mapUsuario(r.usuario) };
                 setUsuarios(p => p.map(u => u.id === admin.id ? actualizado : u));
                 setSesion(actualizado);
                 setMiCuenta({ usuario: miCuenta.usuario.trim(), clave: "", claveNueva: "", claveConfirm: "" });
@@ -12598,7 +12583,7 @@ function PortalAdmin({ onMetodosActualizados, usuarios, setUsuarios, avisos, set
                   <Field label="Teléfono"><Inp value={editU.telefono || ""} onChange={e => setEditU({ ...editU, telefono: e.target.value })} placeholder="Ej: 3001234567" /></Field>
                   <Field label="Usuario (login)"><Inp value={editU.usuario} onChange={e => setEditU({ ...editU, usuario: e.target.value })} /></Field>
                   <Field label="Teléfono 2 (opcional)"><Inp value={editU.telefono2 || ""} onChange={e => setEditU({ ...editU, telefono2: e.target.value })} placeholder="Segundo número" /></Field>
-                  <Field label="Clave"><Inp type="text" value={editU.clave} onChange={e => setEditU({ ...editU, clave: e.target.value })} /></Field>
+                  <Field label={editU.id ? "Clave (déjala vacía para no cambiarla)" : "Clave"}><Inp type="text" value={editU.clave || ""} onChange={e => setEditU({ ...editU, clave: e.target.value })} placeholder={editU.id ? "Sin cambios" : "Clave de acceso"} /></Field>
                   {(editU.rol === "admin" || editU.rol === "tecnico" || editU.rol === "dueno") && (
                     <Field label="Zonas asignadas (puede seleccionar varias)">
                       <div style={{ display: "flex", flexDirection: "column", gap: 6, marginTop: 4 }}>
@@ -13539,8 +13524,10 @@ export default function App() {
     try { return localStorage.getItem("gc_remember_user") || ""; } catch { return ""; }
   });
   const [loginClave, setLoginClave] = useState(() => {
-    try { return localStorage.getItem("gc_remember_clave") || ""; } catch { return ""; }
+    try { localStorage.removeItem("gc_remember_clave"); } catch {} // ya no se guarda la clave; se borra la que hubiera quedado
+    return "";
   });
+  const [loginCargando, setLoginCargando] = useState(false);
   const [loginRecordar, setLoginRecordar] = useState(() => {
     try { return !!localStorage.getItem("gc_remember_user"); } catch { return false; }
   });
@@ -13570,10 +13557,8 @@ export default function App() {
   // Wrapper para guardar sesión en localStorage
   const setSesion = useCallback((u) => {
     setSesionRaw(u);
-    if (u) {
-      try { localStorage.setItem("gc_sesion_id", u.id); } catch {}
-    } else {
-      try { localStorage.removeItem("gc_sesion_id"); } catch {}
+    if (!u) {
+      try { localStorage.removeItem("gc_token"); localStorage.removeItem("gc_sesion_id"); } catch {}
     }
   }, []);
 
@@ -13607,12 +13592,18 @@ export default function App() {
         }
         // Restaurar sesión guardada al recargar la página
         try {
-          const savedId = localStorage.getItem("gc_sesion_id");
-          if (savedId) {
-            const usuarioGuardado = u.find(x => x.id === savedId && x.activo);
-            if (usuarioGuardado) {
-              setSesionRaw(usuarioGuardado);
-              sesionKeyRef.current = { uid: usuarioGuardado.id, key: "restored" };
+          try { localStorage.removeItem("gc_sesion_id"); } catch {} // método anterior (inseguro): ya no se usa
+          const tokenGuardado = localStorage.getItem("gc_token");
+          if (tokenGuardado) {
+            const { data: rs, error: errSes } = await sbRaw.rpc("gc_sesion", { p_token: tokenGuardado });
+            if (!errSes) {
+              if (rs?.ok) {
+                const usuarioGuardado = u.find(x => x.id === rs.usuario.id) || mapUsuario(rs.usuario);
+                setSesionRaw(usuarioGuardado);
+                sesionKeyRef.current = { uid: usuarioGuardado.id, key: "restored" };
+              } else {
+                localStorage.removeItem("gc_token"); // expirada o inválida
+              }
             }
           }
         } catch {}
@@ -13634,28 +13625,46 @@ export default function App() {
     }
   }, [usuarios]);
 
-  const intentarLogin = () => {
-    const q = loginUser.trim().toLowerCase();
-    // Buscar por usuario O por correo electrónico
-    const u = usuarios.find(x =>
-      x.activo && x.clave === loginClave.trim() &&
-      (x.usuario.toLowerCase() === q || (x.correo && x.correo.toLowerCase() === q))
-    );
-    if (!u) { setLoginError("Usuario, correo o clave incorrectos."); return; }
-    // Recordar datos si está marcado
-    if (loginRecordar) {
-      try { localStorage.setItem("gc_remember_user", loginUser.trim()); localStorage.setItem("gc_remember_clave", loginClave.trim()); } catch {}
-    } else {
-      try { localStorage.removeItem("gc_remember_user"); localStorage.removeItem("gc_remember_clave"); } catch {}
-    }
-    // Registrar sesión activa
-    const tabKey = Date.now().toString();
+  const intentarLogin = async () => {
+    if (loginCargando) return;
+    const q = loginUser.trim();
+    const c = loginClave.trim();
+    if (!q || !c) { setLoginError("Ingresa tu usuario (o correo) y tu clave."); return; }
+    setLoginCargando(true);
     try {
-      localStorage.setItem("gc_sesion_activa_" + u.id, tabKey);
-      sesionKeyRef.current = { uid: u.id, key: tabKey };
-    } catch {}
-    setSesion(u);
-    setLoginError("");
+      // La clave se valida en el servidor; el navegador nunca recibe claves de otros usuarios
+      const { data, error } = await sbRaw.rpc("gc_login", { p_usuario: q, p_clave: c });
+      if (error) { setLoginError("No se pudo iniciar sesión. Revisa tu conexión e inténtalo de nuevo."); return; }
+      if (!data?.ok) {
+        setLoginError(data?.error === "bloqueado"
+          ? "Demasiados intentos fallidos. Espera 10 minutos e inténtalo de nuevo."
+          : "Usuario, correo o clave incorrectos.");
+        return;
+      }
+      const u = mapUsuario(data.usuario);
+      try {
+        localStorage.setItem("gc_token", data.token);
+        localStorage.removeItem("gc_sesion_id");
+        localStorage.removeItem("gc_remember_clave");
+      } catch {}
+      // Recordar solo el usuario (nunca la clave)
+      if (loginRecordar) {
+        try { localStorage.setItem("gc_remember_user", q); } catch {}
+      } else {
+        try { localStorage.removeItem("gc_remember_user"); } catch {}
+      }
+      // Registrar sesión activa
+      const tabKey = Date.now().toString();
+      try {
+        localStorage.setItem("gc_sesion_activa_" + u.id, tabKey);
+        sesionKeyRef.current = { uid: u.id, key: tabKey };
+      } catch {}
+      setSesion(u);
+      setLoginError("");
+      setLoginClave("");
+    } finally {
+      setLoginCargando(false);
+    }
   };
 
   const cerrarSesion = useCallback(() => {
@@ -13666,6 +13675,10 @@ export default function App() {
       } catch {}
       sesionKeyRef.current = null;
     }
+    try {
+      const t = localStorage.getItem("gc_token");
+      if (t) sbRaw.rpc("gc_logout", { p_token: t }).then(() => {}, () => {});
+    } catch {}
     setSesion(null); setLoginUser(""); setLoginClave("");
   }, []);
 
