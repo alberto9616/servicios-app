@@ -185,7 +185,9 @@ const mapOrden = r => r ? ({
   fecha: r.fecha, hora: r.hora, estado: r.estado, prioridad: r.prioridad,
   esManual: r.es_manual, zonaId: r.zona_id, datosInstalacion: r.datos_instalacion,
   notas: Array.isArray(r.notas) ? r.notas : [],
-  fechaCreacion: new Date(r.fecha_creacion).getTime()
+  fechaCreacion: new Date(r.fecha_creacion).getTime(),
+  cerradaPor: r.cerrada_por || null,
+  cerradaEn: r.cerrada_en ? new Date(r.cerrada_en).getTime() : null,
 }) : null;
 const mapPropaganda = r => r ? ({ id: r.id, categoria: r.categoria, titulo: r.titulo, descripcion: r.descripcion, activo: r.activo, fecha: r.fecha, imagen: r.imagen, color: r.color }) : null;
 
@@ -402,7 +404,11 @@ const db = {
     const { data, error } = await sb.from("ordenes").insert({ ticket_id: o.ticketId||null, cliente_id: o.clienteId||null, cliente_nombre: o.clienteNombre, secretario_id: o.secretarioId||null, tecnico_id: tecnicoPrincipal, tecnicos_ids: Array.isArray(o.tecnicosIds) ? o.tecnicosIds : (o.tecnicoId ? [o.tecnicoId] : []), tipo: o.tipo, descripcion: o.descripcion||null, direccion: o.direccion||null, telefono_cliente: o.telefonoCliente||null, direccion_anterior: o.direccionAnterior||null, direccion_nueva: o.direccionNueva||null, fecha: o.fecha, hora: o.hora, estado: o.estado||"Pendiente", prioridad: o.prioridad||"normal", es_manual: o.esManual||false, zona_id: o.zonaId||null, datos_instalacion: o.datosInstalacion||null, notas: o.notas||[] }).select().single();
     if (error) throw error; return mapOrden(data);
   },
-  async actualizarEstadoOrden(id, estado) { const { error } = await sb.from("ordenes").update({ estado }).eq("id", id); if (error) throw error; },
+  async actualizarEstadoOrden(id, estado) {
+    const { data, error } = await sb.from("ordenes").update({ estado }).eq("id", id).select("cerrada_por, cerrada_en").maybeSingle();
+    if (error) throw error;
+    return { cerradaPor: data?.cerrada_por || null, cerradaEn: data?.cerrada_en ? new Date(data.cerrada_en).getTime() : null };
+  },
   async actualizarOrden(id, data) { const { error } = await sb.from("ordenes").update(data).eq("id", id); if (error) throw error; },
   // Igual que actualizarOrden, pero devuelve la fila guardada y falla si no se actualizó ninguna fila
   // (así un guardado que no se aplica ya no pasa "en silencio").
@@ -1379,6 +1385,8 @@ const mensajeErrorAmigable = (e) => e?.message?.includes("zona_id_obligatoria")
   : "Error: " + (e?.message || e);
 const formatDate = (d) => new Date(d + "T00:00:00").toLocaleDateString("es-CO", { day: "2-digit", month: "long", year: "numeric" });
 const formatTime = (ts) => new Date(ts).toLocaleString("es-CO", { day: "2-digit", month: "short", hour: "2-digit", minute: "2-digit" });
+// Fecha y hora completas (con año), para registros de auditoría
+const formatFechaHora = (ts) => new Date(ts).toLocaleString("es-CO", { day: "2-digit", month: "short", year: "numeric", hour: "2-digit", minute: "2-digit" });
 const genId = () => Date.now().toString() + Math.random().toString(36).slice(2, 6);
 
 // ── Normalizar texto para búsqueda — elimina acentos y colapsa espacios múltiples ──
@@ -4548,6 +4556,25 @@ function TabOrdenes({ ordenes, setOrdenes, usuarios, setUsuarios, zonas, sesion,
             )}
 
             {o.descripcion && <div style={{ fontSize: 12, color: GC.ink3, marginTop: 4, fontStyle: "italic" }}>{o.descripcion}</div>}
+
+            {(sesion?.rol === "admin" || sesion?.rol === "superusuario") && (() => {
+              const quien = (id) => { const u = usuarios.find(x => x.id === id); return u ? `${u.nombre} (${ROLES[u.rol] || u.rol})` : null; };
+              const creador = quien(o.secretarioId);
+              const cerrada = o.estado === "Completada" || o.estado === "Cancelada";
+              const cerrador = quien(o.cerradaPor);
+              return (
+                <div style={{ marginTop: 7, paddingTop: 6, borderTop: "1px dashed #0000001f", fontSize: 11.5, color: GC.ink3, lineHeight: 1.65 }}>
+                  <div>🕐 Creada el <strong style={{ color: GC.ink2 }}>{o.fechaCreacion ? formatFechaHora(o.fechaCreacion) : "—"}</strong>{creador && <> por <strong style={{ color: GC.ink2 }}>{creador}</strong></>}</div>
+                  {cerrada && (
+                    <div>
+                      {o.estado === "Completada" ? "✅ Completada" : "🚫 Cancelada"}
+                      {o.cerradaEn ? <> el <strong style={{ color: GC.ink2 }}>{formatFechaHora(o.cerradaEn)}</strong></> : null}
+                      {cerrador ? <> por <strong style={{ color: GC.ink2 }}>{cerrador}</strong></> : (o.cerradaPor ? <> por <strong style={{ color: GC.ink2 }}>usuario eliminado</strong></> : <span> — sin registro (orden anterior a esta función)</span>)}
+                    </div>
+                  )}
+                </div>
+              );
+            })()}
           </div>
 
           <MaterialUsadoOrden orden={o} items={inventarioItems || []} usuarioId={sesion?.id} usuarioNombre={sesion?.nombre} />
@@ -4557,8 +4584,8 @@ function TabOrdenes({ ordenes, setOrdenes, usuarios, setUsuarios, zonas, sesion,
             <Sel value={o.estado} onChange={async e => {
               const nuevoEstado = e.target.value;
               try {
-                await db.actualizarEstadoOrden(o.id, nuevoEstado);
-                setOrdenes(prev => prev.map(x => x.id === o.id ? { ...x, estado: nuevoEstado } : x));
+                const cierre = await db.actualizarEstadoOrden(o.id, nuevoEstado);
+                setOrdenes(prev => prev.map(x => x.id === o.id ? { ...x, estado: nuevoEstado, ...cierre } : x));
                 // Traslado completado: sincroniza la nueva dirección como la dirección oficial del cliente.
                 if (nuevoEstado === "Completada" && o.tipo === "Traslado / cambio de domicilio" && o.direccionNueva && o.clienteId) {
                   try {
@@ -4878,8 +4905,8 @@ function PortalTecnico({ usuario, ordenes, setOrdenes, tickets, setTickets, zona
 
   const cambiarEstado = async (ordenId, estado) => {
     try {
-      await db.actualizarEstadoOrden(ordenId, estado);
-      setOrdenes(p => p.map(o => o.id === ordenId ? { ...o, estado } : o));
+      const cierre = await db.actualizarEstadoOrden(ordenId, estado);
+      setOrdenes(p => p.map(o => o.id === ordenId ? { ...o, estado, ...cierre } : o));
       if (estado === "Completada") {
         const orden = ordenes.find(o => o.id === ordenId);
         if (orden?.ticketId) {
